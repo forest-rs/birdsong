@@ -1,12 +1,16 @@
 [package]
 name = "birdsong"
 version = "0.1.0"
-publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Local presence for independent coding agents"
+readme = "README.md"
+description = "A local CLI for tracking coding agent activity, attention requests and overlapping edits"
+keywords = ["cli", "presence", "agents", "codex", "claude"]
+categories = ["command-line-utilities", "development-tools"]
+# Workspace integration tests read the plugin packages outside this crate.
+exclude = ["tests/"]
 
 [dependencies]
 blake3.workspace = true

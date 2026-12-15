@@ -59,3 +59,11 @@ the root changelog. Run the **Release archives** workflow on the same commit
 as green CI. Download the four artifacts and verify the version and target
 of each archive before publishing them with a SHA-256 checksum file under
 one `vX.Y.Z` tag. The workflow only builds artifacts. It never publishes.
+
+## Cargo release
+
+The binary crate ships the CLI. The GitHub archives include both plugins.
+Check `cargo package -p birdsong --locked --list` and
+`cargo publish -p birdsong --locked --dry-run` before publishing. After
+release approval, run `cargo publish -p birdsong --locked` and verify
+`cargo install birdsong --locked --version <version> --root <temporary-dir>`.

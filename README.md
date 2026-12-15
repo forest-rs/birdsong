@@ -16,6 +16,15 @@ forest  62cd25f4
 
 ## Install on macOS or Linux
 
+### With Cargo
+
+With Rust 1.89 or newer, run `cargo install birdsong --locked`. Cargo
+installs the CLI. For Codex and Claude Code, extract the
+[plugin source archive](https://github.com/forest-rs/birdsong/archive/refs/tags/v0.1.0.tar.gz)
+to a permanent location and use that directory for `--source` below.
+
+### With a prebuilt binary
+
 Download the [release archive](https://github.com/forest-rs/birdsong/releases/latest)
 for your machine. Choose `aarch64` for Apple silicon or ARM64 Linux and
 `x86_64` for Intel Macs or x86-64 Linux. Linux builds use glibc.
@@ -44,8 +53,8 @@ If a collector is already running, use `birdsong watch` to attach to it.
 
 ## Connect agents
 
-Use the extracted directory as the local marketplace. Replace `--all` with
-`codex` or `claude` to install just one plugin.
+Use the extracted directory as the local marketplace. Pass its path to
+`--source`. To install just one plugin, replace `--all` with `codex` or `claude`.
 
 ```sh
 birdsong install --all --source "$HOME/.local/share/birdsong"
