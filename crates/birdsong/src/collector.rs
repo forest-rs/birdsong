@@ -3,28 +3,29 @@
 
 //! Single owner of presence, leases and the server clock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruthere::{
-    Activity, Expiry, InMemoryStore, PresenceAddress, PresenceEntryKey, PresenceUpdate, Schema,
-    Timestamp, Visibility, WatchScope,
+    Activity, Expiry, InMemoryStore, PresenceAddress, PresenceEntryKey, PresenceSnapshot,
+    PresenceUpdate, Schema, StoreChangeKind, Timestamp, Visibility, WatchScope,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::Code;
 use crate::event::{Event, Harness, MAX_FILES, Phase, Session, Signal, Workspace, valid_file};
+use crate::feed::{Batch, Feed, Subscription};
 use crate::{Error, Result};
 
 type Presence = Schema<Session, Workspace, String, Harness, (), Signal>;
 const MAX_ENTRIES: usize = 4096;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Edit {
     pub(crate) file: String,
     pub(crate) age_ms: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Row {
     pub(crate) workspace: Workspace,
     pub(crate) session: Session,
@@ -60,6 +61,7 @@ pub(crate) struct Receipt {
 
 pub(crate) struct Collector {
     store: InMemoryStore<Presence>,
+    feed: Feed,
     lease_ms: u64,
     edit_window_ms: u64,
 }
@@ -68,16 +70,71 @@ impl Collector {
     pub(crate) fn new(lease_ms: u64, edit_window_ms: u64) -> Self {
         Self {
             store: InMemoryStore::new(),
+            feed: Feed::default(),
             lease_ms,
             edit_window_ms: edit_window_ms.min(lease_ms),
         }
     }
 
     pub(crate) fn maintenance(&mut self, now: u64) {
-        self.store.expire(Timestamp::new(now));
-        // Queries read current snapshots. No client consumes retained history.
-        self.store
-            .compact_changes_through(self.store.last_sequence());
+        let before = self.store.last_sequence();
+        if self.store.expire(Timestamp::new(now)) > 0 {
+            self.flush(before, now, None);
+        }
+    }
+
+    pub(crate) fn subscribe(&mut self, scope: Option<Workspace>, now: u64) -> Result<Subscription> {
+        self.feed.check_capacity()?;
+        let initial = Batch {
+            baseline: true,
+            sequence: self.store.last_sequence(),
+            at_ms: now,
+            rows: self.rows(scope.clone(), now),
+            removed: Vec::new(),
+        };
+        self.feed.register(scope, initial)
+    }
+
+    // Fold the changes from one report or expiry sweep before exposing them.
+    // A heartbeat updates the row's clock even when ruthere coalesces it.
+    fn flush(&mut self, before: u64, now: u64, refresh: Option<Session>) {
+        let sequence = self.store.last_sequence();
+        if self.feed.active() {
+            let mut subjects: BTreeSet<_> = refresh.into_iter().collect();
+            let mut removed = BTreeSet::new();
+            let changes = self
+                .store
+                .changes_since(before)
+                .expect("only compact after fan-out");
+            for change in changes {
+                let address = match change.kind {
+                    StoreChangeKind::Published(update) => update.address,
+                    StoreChangeKind::Revealed(snapshot) => snapshot.address,
+                    StoreChangeKind::Expired(e) => e.key.address,
+                    StoreChangeKind::Retracted(e) => e.key.address,
+                    StoreChangeKind::Hidden(e) => e.key.address,
+                };
+                subjects.insert(address.subject.clone());
+                removed.insert((address.context, address.subject));
+            }
+            if !subjects.is_empty() {
+                let snapshots = subjects
+                    .iter()
+                    .flat_map(|s| self.store.snapshots_for_subject(s));
+                let rows = self.materialize(snapshots, now);
+                for row in &rows {
+                    removed.remove(&(row.workspace.clone(), row.session.clone()));
+                }
+                self.feed.publish(Batch {
+                    baseline: false,
+                    sequence,
+                    at_ms: now,
+                    rows,
+                    removed: removed.into_iter().collect(),
+                });
+            }
+        }
+        self.store.compact_changes_through(sequence);
     }
 
     pub(crate) fn next_expiry_ms(&self) -> Option<u64> {
@@ -158,6 +215,7 @@ impl Collector {
                 ));
             }
         }
+        let before = self.store.last_sequence();
         if remove {
             for old in previous {
                 self.store
@@ -194,6 +252,11 @@ impl Collector {
                 );
             }
         }
+        self.flush(
+            before,
+            now,
+            (phase != Phase::Ended).then(|| session.clone()),
+        );
         Ok(Receipt {
             session,
             phase,
@@ -207,15 +270,21 @@ impl Collector {
         let snapshots = self
             .store
             .snapshots_in_scope(&scope.map_or(WatchScope::All, WatchScope::Context));
+        self.materialize(snapshots, now)
+    }
+
+    fn materialize(
+        &self,
+        snapshots: impl IntoIterator<Item = PresenceSnapshot<Presence>>,
+        now: u64,
+    ) -> Vec<Row> {
+        let mut edits: BTreeMap<_, Vec<Edit>> = BTreeMap::new();
         let mut rows: BTreeMap<_, Row> = BTreeMap::new();
         for state in snapshots {
             let age_ms = now.saturating_sub(state.observed_at.get());
             let key = (state.address.context.clone(), state.address.subject.clone());
             if let Some(file) = state.address.resource {
-                // A session is always inserted before its shorter-lived file entries.
-                if let Some(row) = rows.get_mut(&key) {
-                    row.recent_edits.push(Edit { file, age_ms });
-                }
+                edits.entry(key).or_default().push(Edit { file, age_ms });
             } else {
                 let signal = *state
                     .extension_facets()
@@ -233,6 +302,11 @@ impl Collector {
                         recent_edits: Vec::new(),
                     },
                 );
+            }
+        }
+        for (key, files) in edits {
+            if let Some(row) = rows.get_mut(&key) {
+                row.recent_edits = files;
             }
         }
         rows.into_values().collect()

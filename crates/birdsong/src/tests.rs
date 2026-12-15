@@ -317,3 +317,58 @@ fn external_reports_use_collector_time_and_lease_expiry() {
     store.maintenance(115);
     assert_eq!(store.status(115).sessions, 0);
 }
+
+#[test]
+fn subscriptions_pair_snapshots_with_changes_and_scope_moves() {
+    let mut store = Collector::new(100, 30);
+    let first = signal(Host::Claude, "PostToolUse", true);
+    let file = first.edits[0].clone();
+    let a = first.workspace.clone();
+    let mut moved = signal(Host::Claude, "Stop", false);
+    moved.workspace.id = "bbbbbbbbbbbbbbbb".into();
+    let b = moved.workspace.clone();
+    let original = store.apply(first, 10).unwrap();
+    let mut old = store.subscribe(Some(a), 11).unwrap();
+    let mut new = store.subscribe(Some(b), 11).unwrap();
+    let mut both = store.subscribe(None, 11).unwrap();
+    // Queue updates before even reading the baseline.
+    let change = store.apply(moved, 12).unwrap();
+    let start = old.next().unwrap().unwrap();
+    assert_eq!(start.sequence, original.sequence);
+    assert_eq!(start.rows[0].recent_edits[0].file, file);
+    assert!(new.next().unwrap().unwrap().rows.is_empty());
+    let left = old.next().unwrap().unwrap();
+    let joined = new.next().unwrap().unwrap();
+    assert_eq!(left.sequence, change.sequence);
+    assert!(left.rows.is_empty() && joined.removed.is_empty());
+    assert_eq!(left.removed[0].1, joined.rows[0].session);
+    assert!(joined.rows[0].recent_edits.is_empty());
+    both.next().unwrap();
+    let combined = both.next().unwrap().unwrap();
+    assert_eq!((combined.rows.len(), combined.removed.len()), (1, 1));
+}
+
+#[test]
+fn subscribers_follow_refresh_edit_expiry_and_session_expiry() {
+    let mut store = Collector::new(100, 30);
+    let mut stream = store.subscribe(None, 0).unwrap();
+    stream.next().unwrap();
+    store
+        .apply(signal(Host::Claude, "PostToolUse", true), 10)
+        .unwrap();
+    let change = stream.next().unwrap().unwrap();
+    store
+        .apply(signal(Host::Claude, "UserPromptSubmit", true), 31)
+        .unwrap();
+    let refreshed = stream.next().unwrap().unwrap();
+    assert_eq!(change.sequence, refreshed.sequence);
+    assert_eq!(refreshed.rows[0].expires_in_ms, 100);
+    store.maintenance(40);
+    let expiry = stream.next().unwrap().unwrap();
+    assert!(expiry.rows[0].recent_edits.is_empty());
+    assert_eq!(expiry.rows[0].expires_in_ms, 91);
+    store.maintenance(131);
+    let end = stream.next().unwrap().unwrap();
+    assert_eq!(end.removed.len(), 1);
+    assert!(end.rows.is_empty());
+}

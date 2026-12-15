@@ -683,3 +683,200 @@ fn host_packages_agree_on_skills_and_shared_hook_behavior() {
         assert!(patch.parse::<u64>().is_ok());
     }
 }
+
+struct Live {
+    child: Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Live {
+    fn open(f: &Fixture, args: &[&str]) -> Self {
+        let mut child = f
+            .command()
+            .args(args)
+            .args(["--json", "--color", "always"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn next(&self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(6))
+            .expect("missing stream frame");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["version"], 1, "stream schema changed");
+        assert_eq!(value["ok"], true, "expected a successful frame");
+        value["data"].clone()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        self.child.wait().unwrap();
+    }
+}
+
+#[test]
+fn subscriptions_capture_brief_attention_and_overlap_without_duplicate_alerts() {
+    let mut f = Fixture::new();
+    f.start();
+    let event = |host, phase, paths: &[&str]| {
+        f.report(&[host, "--files"], &json!({"version":1,"session_id":"private-id","cwd":f.root,"phase":phase,"edits":paths}), true);
+    };
+    event("pi", "working", &["demo.rs", "hidden.rs"]);
+    let mut live = Live::open(
+        &f,
+        &[
+            "subscribe",
+            "--repo",
+            ".",
+            "--file",
+            "demo.rs",
+            "--events",
+            "conflicts,attention",
+            "--count",
+            "4",
+        ],
+    );
+    let baseline = live.next();
+    assert_eq!(baseline["kind"], "baseline");
+    assert_eq!(baseline["events"], json!([]));
+    event("other", "permission_requested", &["hidden.rs"]);
+    event("other", "permission_requested", &["demo.rs"]);
+    event("other", "permission_requested", &["demo.rs"]);
+    event("other", "working", &[]);
+    event("other", "ended", &[]);
+    let delta = live.next();
+    assert_eq!(delta["kind"], "delta");
+    let text = delta.to_string();
+    assert!(!text.contains("hidden.rs") && !text.contains("private-id"));
+    assert_eq!(delta["events"].as_array().unwrap().len(), 2);
+    assert_eq!(delta["events"][0]["phase"], "permission_requested");
+    assert_eq!(delta["events"][1]["file"], "demo.rs");
+    assert_eq!(delta["events"][1]["sessions"].as_array().unwrap().len(), 2);
+    let cleared = live.next();
+    assert_eq!(cleared["events"][0]["kind"], "attention");
+    assert!(cleared["events"][0]["phase"].is_null());
+    assert_eq!(live.next()["events"][0]["sessions"], json!([]));
+    assert!(matches!(
+        live.lines.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(live.child.wait().unwrap().success());
+}
+
+#[test]
+fn streaming_connections_leave_workers_available_and_stop_on_disconnect() {
+    let mut f = Fixture::new();
+    f.start();
+    let mut streams = Vec::new();
+    for _ in 0..17 {
+        let mut socket = UnixStream::connect(f.root.join("home/collector.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        writeln!(
+            socket,
+            "{}",
+            json!({"version":1,"payload":{"Subscribe":null}})
+        )
+        .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["payload"]["Update"]["rows"], json!([]));
+        streams.push(reader);
+    }
+    assert_eq!(streams.len(), 17);
+    let mut live = Live::open(&f, &["subscribe"]);
+    assert_eq!(live.next()["kind"], "baseline");
+    let watch = Live::open(&f, &["watch", "--interval", "3600"]);
+    assert_eq!(watch.next()["sessions"], json!([]));
+    f.hook(CODEX, "SessionStart", json!({}));
+    assert_eq!(f.query(&["status"])["sessions"], 1);
+    assert_eq!(live.next()["events"][0]["kind"], "presence");
+    assert_eq!(watch.next()["sessions"][0]["session"]["host"], "codex");
+    f.stop();
+    assert!(matches!(
+        live.lines.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(!live.child.wait().unwrap().success());
+    let err: Value = serde_json::from_reader(live.child.stderr.take().unwrap()).unwrap();
+    assert_eq!(err["error"]["code"], "stream_closed");
+}
+
+#[test]
+fn expiration_reaches_an_idle_subscriber_without_an_rpc() {
+    let mut f = Fixture::new();
+    f.server = Some(
+        f.command()
+            .args(["serve", "--lease-secs", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    while !f.command().arg("status").output().unwrap().status.success() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let live = Live::open(&f, &["subscribe", "--events", "presence"]);
+    assert_eq!(live.next()["events"], json!([]));
+    f.hook(CODEX, "SessionStart", json!({}));
+    let observed = live.next();
+    assert_eq!(observed["events"][0]["state"]["phase"], "ready");
+    let expired = live.next();
+    assert_eq!(
+        expired["events"][0]["session"],
+        observed["events"][0]["session"]
+    );
+    assert_eq!(expired["events"][0]["state"], Value::Null);
+}
+
+#[test]
+fn pre_subscription_collectors_get_an_actionable_upgrade_diagnostic() {
+    let f = Fixture::new();
+    let home = f.root.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("identity.key"), [1; 32]).unwrap();
+    fs::set_permissions(home.join("identity.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(home.join("collector.sock")).unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut socket).read_line(&mut line).unwrap();
+        assert!(
+            line.contains("Subscribe"),
+            "expected subscription handshake"
+        );
+        writeln!(socket,"{}",json!({"version":1,"payload":{"Failed":{"code":"invalid_input","message":"Invalid Birdsong socket message"}}})).unwrap();
+    });
+    let result = f.command().args(["subscribe", "--json"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "protocol_mismatch");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart")
+    );
+    worker.join().unwrap();
+}

@@ -97,7 +97,8 @@ impl Roster {
                     .push(row.session.clone());
             }
         }
-        let conflicts: Vec<_> = groups
+        // Keep the lookup order explicit even if grouping changes later.
+        let mut conflicts: Vec<_> = groups
             .into_iter()
             .filter(|(_, owners)| owners.len() > 1)
             .map(|((workspace, file), sessions)| Overlap {
@@ -106,6 +107,7 @@ impl Roster {
                 sessions,
             })
             .collect();
+        conflicts.sort_by(|a, b| (&a.workspace, &a.file).cmp(&(&b.workspace, &b.file)));
         if view == View::Conflicts {
             let participants: std::collections::BTreeSet<_> =
                 conflicts.iter().flat_map(|group| &group.sessions).collect();

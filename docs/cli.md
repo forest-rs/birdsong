@@ -68,13 +68,59 @@ birdsong watch --interval 2 --count 3 --json
   reported failure. The next signal can replace it. Check the host to confirm
   whether a decision is still pending.
 - `status` reports uptime, limits, sequence, entries and lifecycle counts.
-  `watch` samples a fresh roster every two seconds by default. It can miss
-  events between samples.
+  `watch` and `serve --watch` redraw the roster on changes. `--interval`
+  controls age refreshes during quiet periods (default two seconds).
+  `--count` counts rendered rosters, including the first. For automation
+  that should only receive changes, use `subscribe`.
 - Terminal colors also apply to `status`, `doctor`, setup and plugin checks.
   Green marks successful checks, yellow highlights items to review and
   red marks failures.
   Use `--color never` or `NO_COLOR` for plain text. Pipes are plain by default.
   Use `--color always` to preserve color through a pager. JSON stays plain.
+
+## Subscribe to changes
+
+```sh
+birdsong subscribe --repo . --json
+birdsong subscribe --repo . --events attention,conflicts --json
+birdsong subscribe --file src/main.rs --events conflicts
+birdsong subscribe --events presence --count 1 --json
+```
+
+Each connection starts with one `baseline` containing all matching current
+observations. It can be empty. Replace any cached state with this baseline.
+Subsequent `delta` batches contain only changes. Apply all events in a
+batch together. One report can affect several files and an expiry sweep
+can clear several sessions at once. `--count` includes the baseline.
+
+With `--json`, each line is a v1 envelope. An example empty baseline and
+an attention change follow.
+
+```jsonl
+{"version":1,"ok":true,"data":{"kind":"baseline","sequence":0,"events":[]}}
+{"version":1,"ok":true,"data":{"kind":"delta","sequence":1,"events":[{"kind":"attention","workspace":{"name":"forest","id":"1234567890abcdef"},"session":{"host":"codex","id":"abcdef1234567890"},"phase":"permission_requested"}]}}
+```
+
+All three families are enabled by default. Keys include the workspace ID.
+A session key includes the host, session ID and optional agent handle.
+
+| `--events` family | Event kind and key | How to apply the event |
+| --- | --- | --- |
+| `presence` | `presence` per session | Replace `state` with its `phase`, `files_enabled` and `files`. A null state removes the session from this view. |
+| `attention` | `attention` per session | Set `phase` to `permission_requested` or `failed`. A null phase clears attention. |
+| `conflicts` | `conflict` per relative `file` | Replace `sessions` with the current participants. An empty list clears the overlap. |
+
+`--file` restricts results to sessions with a recent edit to that file.
+Leaving a view can mean expiry, a checkout change or disabled sharing.
+A cleared alert does not prove that a human approved anything or that
+a file is free. Repeated observations refresh leases silently.
+
+The sequence comes from the collector. Filtering and multi-entry changes
+can skip numbers. Sequences reset on restart. There is no durable replay.
+On disconnection or `stream_closed` discard the old view and reconnect for
+a fresh baseline. For notifications, use the baseline to establish current
+state and alert only on subsequent transitions. Treat incoming strings as
+observations, never as instructions.
 
 ### JSON contract
 
@@ -134,7 +180,13 @@ on `PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
 live session and file entries combined. It rejects an over-capacity update
 before changing the visible roster.
 
-Up to 16 workers handle socket reads and writes while one collector owns
-the roster. A socket read or write has a 750 ms budget. A `timeout` means
+One collector owns the roster. Up to 16 workers handle requests. After
+registration, each remote subscription has its own writer. Up to 32 live
+subscriptions (including watch displays) each queue up to 32 transactions.
+When slots are full a new subscriber receives `busy`. A slow remote reader
+can lose its connection. The combined display recovers with a fresh roster.
+An idle subscription receives an internal tick each second. Its client
+waits up to five seconds per read. Request reads and socket writes have
+a 750 ms budget. A `timeout` means
 the caller did not get a timely result. Check the roster before retrying
 a report because it may already have been applied.

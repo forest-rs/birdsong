@@ -79,7 +79,12 @@ birdsong who --repo .
 birdsong attention --repo .
 birdsong conflicts --repo .
 birdsong status --json
+birdsong subscribe --repo . --events attention,conflicts --json
 ```
+
+Use `watch` for a live roster or `subscribe` for a stream of changes.
+A subscription starts with the current state, then reports matching
+transitions as they happen. [See the event format](docs/cli.md#subscribe-to-changes).
 
 The collector keeps observations in memory. Prompts, transcripts, command
 bodies and tool output stay out of the roster. Other processes running as

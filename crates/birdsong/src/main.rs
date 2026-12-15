@@ -6,27 +6,28 @@
 mod collector;
 mod error;
 mod event;
+mod feed;
 mod identity;
 mod ipc;
 mod plugins;
+mod stream;
 mod ui;
 mod view;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
-use collector::{Collector, Row};
+use collector::Collector;
 use error::{Code, Error, Result};
-use event::{Harness, Host, Workspace};
+use event::{Harness, Host};
 use ipc::{Request, Response};
 use ui::Output;
-use view::{Filter, Roster, Selection, View};
+use view::{Filter, Roster, View};
 
 #[derive(Parser)]
 #[command(
@@ -83,6 +84,22 @@ enum Command {
     Conflicts(Filter),
     /// Refresh the roster until interrupted.
     Watch(WatchOptions),
+    /// Stream a baseline and live changes, optionally as newline-delimited JSON.
+    Subscribe {
+        #[command(flatten)]
+        filter: Filter,
+        /// Choose one or more event families, separated by commas.
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            default_value = "presence,attention,conflicts"
+        )]
+        events: Vec<stream::Family>,
+        /// Stop after N output batches, including the baseline.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        count: Option<u64>,
+    },
     /// Check collector availability, lease settings and event counts.
     Status,
     /// Read one host lifecycle event from stdin. Plugins use this command.
@@ -110,7 +127,7 @@ const DEFAULT_INTERVAL: u64 = 2;
 struct WatchOptions {
     #[command(flatten)]
     filter: Filter,
-    /// Seconds between samples (default 2).
+    /// Refresh ages after this many quiet seconds (default 2).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
     interval: Option<u64>,
     /// Stop after this many samples.
@@ -157,7 +174,7 @@ fn publish(home: &Path, event: event::Event, json: bool) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let output = cli.output;
     let home = || collector_home(cli.home);
-    let (view, filter, interval, count) = match cli.command {
+    let (view, filter) = match cli.command {
         Command::Install { targets, source } => {
             return plugins::install(targets, source.as_deref(), output);
         }
@@ -178,16 +195,15 @@ fn run(cli: Cli) -> Result<()> {
             let home = ipc::prepare(&home()?)?;
             let render = if watch {
                 let selection = display.filter.resolve(&home.identity)?;
-                Some(move |local: ipc::LocalWatch| {
-                    show(
-                        View::Who,
-                        selection,
+                Some((selection.workspace, move |mut local: ipc::LocalWatch| {
+                    stream::watch(
+                        || local.next(),
+                        selection.file,
                         display.interval.unwrap_or(DEFAULT_INTERVAL),
                         display.count,
                         output,
-                        |scope| local.rows(scope),
                     )
-                })
+                }))
             } else {
                 None
             };
@@ -233,64 +249,60 @@ fn run(cli: Cli) -> Result<()> {
             )?;
             return publish(&home, event, output.json);
         }
-        Command::Who(filter) => (View::Who, filter, 0, Some(1)),
-        Command::Attention(filter) => (View::Attention, filter, 0, Some(1)),
-        Command::Conflicts(filter) => (View::Conflicts, filter, 0, Some(1)),
-        Command::Watch(display) => (
-            View::Who,
-            display.filter,
-            display.interval.unwrap_or(DEFAULT_INTERVAL),
-            display.count,
-        ),
+        Command::Who(filter) => (View::Who, filter),
+        Command::Attention(filter) => (View::Attention, filter),
+        Command::Conflicts(filter) => (View::Conflicts, filter),
+        Command::Watch(display) => {
+            let home = home()?;
+            let selection = display.filter.resolve(&ipc::identity(&home)?)?;
+            let mut remote = ipc::Remote::open(&home, selection.workspace)?;
+            return stream::watch(
+                || remote.next(),
+                selection.file,
+                display.interval.unwrap_or(DEFAULT_INTERVAL),
+                display.count,
+                output,
+            );
+        }
+        Command::Subscribe {
+            filter,
+            events,
+            count,
+        } => {
+            let home = home()?;
+            let selection = filter.resolve(&ipc::identity(&home)?)?;
+            let remote = ipc::Remote::open(&home, selection.workspace)?;
+            return stream::subscribe(remote, selection.file, events, count, output);
+        }
     };
     let home = home()?;
+    let selection = filter.resolve(&ipc::identity(&home)?)?;
+    let Response::Roster(rows) = ipc::call(&home, Request::Roster(selection.workspace))? else {
+        return Err(Error::invalid("Expected a roster"));
+    };
     show(
-        view,
-        filter.resolve(&ipc::identity(&home)?)?,
-        interval,
-        count,
+        Roster::select(rows, view, selection.file.as_deref()),
+        false,
         output,
-        |scope| {
-            let Response::Roster(rows) = ipc::call(&home, Request::Roster(scope))? else {
-                return Err(Error::invalid("Expected a roster"));
-            };
-            Ok(rows)
-        },
     )
 }
 
-fn show(
-    view: View,
-    selection: Selection,
-    interval: u64,
-    count: Option<u64>,
-    output: Output,
-    rows: impl Fn(Option<Workspace>) -> Result<Vec<Row>>,
-) -> Result<()> {
-    let tty = io::stdout().is_terminal();
-    let palette = output.palette(io::stdout());
-    for n in 1.. {
-        let roster = Roster::select(
-            rows(selection.workspace.clone())?,
-            view,
-            selection.file.as_deref(),
-        );
-        if output.json {
-            emit(&roster)?;
+fn show(roster: Roster, refresh: bool, output: Output) -> Result<()> {
+    if output.json {
+        emit(&roster)?;
+    } else {
+        let prefix = if refresh && io::stdout().is_terminal() {
+            "\x1b[2J\x1b[H"
         } else {
-            let prefix = if tty && interval > 0 {
-                "\x1b[2J\x1b[H"
-            } else {
-                ""
-            };
-            write!(io::stdout(), "{prefix}{}", roster.render(palette))?;
-        }
-        io::stdout().flush()?;
-        if count == Some(n) {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(interval));
+            ""
+        };
+        write!(
+            io::stdout(),
+            "{prefix}{}",
+            roster.render(output.palette(io::stdout()))
+        )?;
     }
+    io::stdout().flush()?;
     Ok(())
 }
 

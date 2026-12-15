@@ -12,6 +12,9 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ### Added
 
+- Subscribe to live presence, attention and file overlaps with
+  `birdsong subscribe`. Each connection starts with a baseline. Use
+  `--json` for [machine-readable changes](../../docs/cli.md#subscribe-to-changes).
 - Collect local Codex and Claude Code activity in memory using `ruthere`.
 - Inspect recent sessions, permission requests, failures and overlapping
   edits in the terminal or with versioned JSON queries.
@@ -29,6 +32,10 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ### Changed
 
+- Restart the collector after updating to enable subscriptions and streaming
+  watches. Earlier collectors still serve one-shot queries. Both watch
+  modes now redraw on changes. `--interval` controls quiet age refreshes, so
+  `--count` may complete sooner than with fixed-interval polling.
 - Use typed error codes. A stopped collector now reports `unavailable` in
   combined watch mode too. The `listener` code remains for listener failures.
   A newer peer's unrecognized code maps to `unknown` with its message intact.
