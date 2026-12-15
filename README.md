@@ -14,24 +14,27 @@ forest  62cd25f4
       shared  src/lib.rs  (3s ago)
 ```
 
-## Try it
+## Install on macOS or Linux
 
-On macOS or Linux with Rust 1.89 or newer, run the demo from this checkout.
+Download the [release archive](https://github.com/forest-rs/birdsong/releases/latest)
+for your machine. Choose `aarch64` for Apple silicon or ARM64 Linux and
+`x86_64` for Intel Macs or x86-64 Linux. Linux builds use glibc.
+
+From your download directory, replace `ARCHIVE.tar.gz` with the filename.
 
 ```sh
-./scripts/demo.sh
+root="$HOME/.local/share/birdsong"
+mkdir -p "$root" "$HOME/.local/bin"
+tar -xzf ARCHIVE.tar.gz -C "$root" --strip-components=1
+ln -s "$root/bin/birdsong" "$HOME/.local/bin/birdsong"
 ```
 
-The demo starts a temporary collector, sends sample events through both hook
-adapters, prints the roster and a JSON conflict query, then cleans up.
-It requires no agent account or plugin installation.
+Put `~/.local/bin` on PATH for your shell and agents. Keep the extracted
+directory in place. It contains the binary and both plugin packages.
 
-## Use it locally
-
-Install the CLI and run the collector and live roster in one terminal.
+## Try it
 
 ```sh
-cargo install --locked --path crates/birdsong
 birdsong serve --watch
 ```
 
@@ -41,15 +44,11 @@ If a collector is already running, use `birdsong watch` to attach to it.
 
 ## Connect agents
 
-From the Birdsong checkout, choose one host or use `--all` for every supported
-CLI on PATH. Keep the checkout available as the local marketplace source.
+Use the extracted directory as the local marketplace. Replace `--all` with
+`codex` or `claude` to install just one plugin.
 
 ```sh
-birdsong install codex
-birdsong install claude
-# Or install both in one step
-birdsong install --all
-
+birdsong install --all --source "$HOME/.local/share/birdsong"
 birdsong plugins list
 birdsong doctor
 ```
@@ -92,17 +91,23 @@ your user can read and publish activity.
 
 - [CLI reference](docs/cli.md) covers filters, JSON, limits and troubleshooting.
 - [Connect another harness](docs/report.md) with `birdsong report`.
-- [Upgrading](crates/birdsong/CHANGELOG.md) covers collector and plugin changes.
+- [Upgrading](docs/cli.md#upgrading) covers collector and plugin changes.
 
 ## Development
 
-- [Rust workspace](crates/birdsong) contains one CLI binary. `event` adapts host
+From a checkout with Rust 1.89 or newer, run `./scripts/demo.sh` for a
+temporary roster with sample activity. No agent account is needed.
+Install from source with `cargo install --locked --path crates/birdsong`
+and run `birdsong install --all` from the checkout to use it as the
+marketplace. Keep that checkout available while it is registered.
+
+- [Rust workspace](https://github.com/forest-rs/birdsong/tree/main/crates/birdsong) contains one CLI binary. `event` adapts host
   JSON, `collector` owns state, `ipc` handles the local socket and `view`
   produces terminal and machine-readable results. The `plugins` module
   delegates installation and inspection to the two host CLIs.
 - [Codex](plugins/codex/birdsong) and [Claude Code](plugins/claude/birdsong)
   packages carry host-specific manifests, hooks and the roster skill.
-- [Changelog](crates/birdsong/CHANGELOG.md) tracks user-facing changes.
+- [Changelog](CHANGELOG.md) tracks user-facing changes.
   [Contributing](CONTRIBUTING.md) lists the local checks.
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

@@ -16,11 +16,24 @@ each session, child and workspace a stable local handle across rebuilds
 and restarts. Keep the key in place. A different key changes every handle.
 Processes that can read the key can reproduce handles for guessed inputs.
 
+## Upgrading
+
+Stop the old collector, replace the CLI and start `birdsong serve` again.
+The in-memory roster repopulates as agents report. A collector built before
+subscriptions can still answer one-shot queries and return `protocol_mismatch`
+for `watch` or `subscribe`. Keep `identity.key` in your collector directory.
+If you used a build from before keyed IDs, handles change once.
+
+The Codex plugin has its own version. If `birdsong doctor` flags Codex
+plugin 0.1.0, update the registered marketplace files, run
+`codex plugin add birdsong@birdsong-local` and review `/hooks` in a fresh
+session. The 0.1.1 plugin explicitly registers the hooks.
+
 ## Plugin management
 
 Birdsong asks the native CLIs to install `birdsong@birdsong-local`. It
-reuses a registered marketplace. To select a checkout from elsewhere, pass
-`--source /path/to/birdsong`. A different registered source produces an
+reuses a registered marketplace. Use `--source /path/to/birdsong` to select
+an extracted release or checkout. A different registered source produces an
 error so you can review it in the host. Repeating installation preserves
 disabled plugins. Use the host's plugin manager for updates.
 

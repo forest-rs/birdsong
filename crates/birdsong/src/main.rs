@@ -51,7 +51,7 @@ enum Command {
     Install {
         #[command(flatten)]
         targets: plugins::Targets,
-        /// Birdsong checkout root. Defaults to the registered marketplace or current directory.
+        /// Extracted release or checkout root. Defaults to the registered marketplace or current directory.
         #[arg(long, value_name = "DIR")]
         source: Option<PathBuf>,
     },

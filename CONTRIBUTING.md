@@ -48,5 +48,14 @@ claude plugin validate --strict .claude-plugin/marketplace.json
 
 Update the relevant plugin version when changing an installed package so
 the host can refresh its cached copy. Keep its major and minor version aligned
-with the CLI. Each plugin can advance its patch independently. Record user-visible changes in the
-[crate changelog](crates/birdsong/CHANGELOG.md).
+with the CLI. Each plugin can advance its patch independently. Record
+user-visible changes in the [repository changelog](CHANGELOG.md).
+
+## Release archives
+
+Run `./scripts/package.sh` from a clean checkout to build and test the native
+archive under `target/dist/`. The CLI version must have a dated section in
+the root changelog. Run the **Release archives** workflow on the same commit
+as green CI. Download the four artifacts and verify the version and target
+of each archive before publishing them with a SHA-256 checksum file under
+one `vX.Y.Z` tag. The workflow only builds artifacts. It never publishes.

@@ -223,12 +223,12 @@ impl Host {
         if !valid || !root.join(plugin).is_dir() {
             return Err(Error::new(
                 Code::MarketplaceMissing,
-                "Run from the Birdsong checkout or pass --source DIR pointing to its root.",
+                "Pass --source DIR pointing to an extracted Birdsong release or checkout.",
             ));
         }
         let dir = root
             .to_str()
-            .ok_or_else(|| Error::invalid("Expected a UTF-8 checkout path"))?;
+            .ok_or_else(|| Error::invalid("Expected a UTF-8 marketplace path"))?;
         progress("Registering birdsong-local");
         run(
             self.executable(),
@@ -337,7 +337,7 @@ fn check(host: Host, operation: &Operation<'_>, output: Output) -> Check {
     let (state, message) = match host.apply(operation, output) {
         Ok(Installation::LegacyCodex) => {
             error_code = Some(Code::PluginUpdateRequired);
-            (State::Enabled, "Update the checkout, then run 'codex plugin add birdsong@birdsong-local'.".into())
+            (State::Enabled, "Update the marketplace files, then run 'codex plugin add birdsong@birdsong-local'.".into())
         }
         Ok(Installation::Enabled) => (State::Enabled, match host {
             Host::Codex => "Installed and enabled. Review and trust Birdsong in /hooks in a new Codex session.".into(),
@@ -345,7 +345,7 @@ fn check(host: Host, operation: &Operation<'_>, output: Output) -> Check {
         }),
         Ok(Installation::Disabled) => (State::Disabled, "Installed but disabled. Enable Birdsong in the host if desired.".into()),
         Ok(Installation::Absent) if matches!(operation, Operation::Uninstall) => (State::Absent, "User plugin absent.".into()),
-        Ok(Installation::Absent) => (State::Absent, format!("No user plugin. Run 'birdsong install {}' from the Birdsong checkout.", host.executable())),
+        Ok(Installation::Absent) => (State::Absent, format!("No user plugin. Run 'birdsong install {}' from the extracted release or checkout.", host.executable())),
         Err(e) => {
             let state = if e.code == Code::HostMissing { State::HostMissing } else { State::Unknown };
             error_code = Some(e.code);
