@@ -25,6 +25,12 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 - Run the collector and live roster in one terminal with `birdsong serve --watch`.
   The standalone `serve` and `watch` commands remain available.
 
+### Changed
+
+- Version local socket requests and replies separately from report JSON.
+  Restart the collector after upgrading. Old and new peers now report
+  `protocol_mismatch` instead of applying incompatible messages.
+
 ### Fixed
 
 - Scope Codex plugin checks to `birdsong-local`, show progress during setup

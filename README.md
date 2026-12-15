@@ -163,6 +163,7 @@ before filtering. Zero conflicts cannot prove exclusive access.
 Failures return a nonzero exit code and, with `--json`, a versioned error
 on stderr with `ok: false`, `error.code` and `error.message`. Codes include
 `unavailable`, `busy`, `timeout`, `capacity`, `invalid_input`, `io` and `usage`.
+If you see `protocol_mismatch`, update clients and restart the collector.
 Run `birdsong status --json` from the agent environment to diagnose PATH,
 socket or sandbox access. To check a hook directly, pipe one host event to
 `birdsong hook codex --json` or `birdsong hook claude --json`.

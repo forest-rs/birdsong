@@ -12,11 +12,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::collector::{Collector, Receipt, Row, Status};
 use crate::event::{Event, Workspace};
 use crate::{Error, Result};
+
+mod protocol;
 
 const SOCKET: &str = "collector.sock";
 const REQUEST_MAX: u64 = 128 * 1024;
@@ -79,7 +81,7 @@ fn send(stream: &mut UnixStream, message: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn receive<T: DeserializeOwned>(stream: &mut UnixStream, max: u64, deadline: Instant) -> Result<T> {
+fn receive(stream: &mut UnixStream, max: u64, deadline: Instant) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     let mut chunk = [0; 8192];
     while (line.len() as u64) < max {
@@ -96,8 +98,7 @@ fn receive<T: DeserializeOwned>(stream: &mut UnixStream, max: u64, deadline: Ins
         }
         line.extend_from_slice(&part[..len]);
         if end.is_some() {
-            return serde_json::from_slice(&line)
-                .map_err(|_| Error::invalid("Invalid message. Check CLI and collector versions."));
+            return Ok(line);
         }
     }
     Err(Error::invalid("Incomplete or oversized message"))
@@ -112,8 +113,9 @@ pub(crate) fn call(home: &Path, request: Request) -> Result<Response> {
             ),
         )
     })?;
-    send(&mut stream, &request)?;
-    match receive(&mut stream, RESPONSE_MAX, Instant::now() + TIMEOUT)? {
+    send(&mut stream, &protocol::frame(request))?;
+    let bytes = receive(&mut stream, RESPONSE_MAX, Instant::now() + TIMEOUT)?;
+    match protocol::decode(&bytes)? {
         Response::Failed(err) => Err(err),
         response => Ok(response),
     }
@@ -141,9 +143,28 @@ enum Work {
     ListenerStopped,
 }
 
-fn dispatch(stream: &mut UnixStream, tx: &SyncSender<Work>) -> Result<Response> {
+fn respond(stream: &mut UnixStream, tx: &SyncSender<Work>) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
-    let request = receive(stream, REQUEST_MAX, deadline)?;
+    let request = receive(stream, REQUEST_MAX, deadline).map(|bytes| protocol::decode(&bytes));
+    let request = match request {
+        // Only the upgrade diagnostic uses the legacy reply shape. Never
+        // apply an unversioned request even if the payload still looks valid.
+        Ok(Err(protocol::DecodeError::Legacy)) => {
+            return send(
+                stream,
+                &Response::Failed(protocol::DecodeError::Legacy.into()),
+            );
+        }
+        Ok(result) => result.map_err(Error::from),
+        Err(err) => Err(err),
+    };
+    let response = request
+        .and_then(|req| dispatch(req, tx, deadline))
+        .unwrap_or_else(Response::Failed);
+    send(stream, &protocol::frame(response))
+}
+
+fn dispatch(request: Request, tx: &SyncSender<Work>, deadline: Instant) -> Result<Response> {
     let (reply, response) = mpsc::channel();
     tx.try_send(Work::Request {
         request,
@@ -176,8 +197,7 @@ fn listen(listener: UnixListener, tx: SyncSender<Work>) -> Result<()> {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                let response = dispatch(&mut stream, &tx).unwrap_or_else(Response::Failed);
-                let _ = send(&mut stream, &response);
+                let _ = respond(&mut stream, &tx);
             }
             let _ = tx.send(Work::ListenerStopped);
         })?;
