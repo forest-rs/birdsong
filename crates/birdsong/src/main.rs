@@ -6,6 +6,7 @@
 mod collector;
 mod event;
 mod ipc;
+mod plugins;
 mod view;
 
 use std::io::{self, IsTerminal, Write};
@@ -28,6 +29,8 @@ type Result<T> = std::result::Result<T, Error>;
 struct Error {
     code: String,
     message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
 }
 
 impl Error {
@@ -35,6 +38,7 @@ impl Error {
         Self {
             code: code.to_owned(),
             message: message.into(),
+            details: None,
         }
     }
     fn invalid(message: &str) -> Self {
@@ -74,6 +78,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install Birdsong via the host's plugin marketplace.
+    Install {
+        #[command(flatten)]
+        targets: plugins::Targets,
+        /// Birdsong checkout root. Defaults to the registered marketplace or current directory.
+        #[arg(long, value_name = "DIR")]
+        source: Option<PathBuf>,
+    },
+    /// Remove the user plugin, keeping its marketplace and data.
+    Uninstall(plugins::Targets),
+    /// Inspect host plugins.
+    #[command(subcommand)]
+    Plugins(plugins::Plugins),
+    /// Diagnose collector connectivity and host plugin setup.
+    Doctor,
     /// Run the foreground collector until interrupted.
     Serve {
         /// Expire a session after this many seconds without a signal.
@@ -121,21 +140,36 @@ fn emit(data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<()> {
-    let home = cli
-        .home
+fn collector_home(home: Option<PathBuf>) -> Result<PathBuf> {
+    let home = home
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".birdsong")))
         .ok_or_else(|| Error::invalid("Set BIRDSONG_HOME or HOME"))?;
     if !home.is_absolute() {
         return Err(Error::invalid("BIRDSONG_HOME must be absolute"));
     }
+    Ok(home)
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let home = || collector_home(cli.home);
     let (view, filter, interval, count) = match cli.command {
+        Command::Install { targets, source } => {
+            return plugins::install(targets, source.as_deref(), cli.json);
+        }
+        Command::Uninstall(targets) => return plugins::uninstall(targets, cli.json),
+        Command::Plugins(plugins::Plugins::List) => return plugins::inspect(None, cli.json),
+        Command::Doctor => return plugins::inspect(Some(&home()?), cli.json),
         Command::Serve {
             lease_secs,
             edit_secs,
-        } => return ipc::serve(&home, Collector::new(lease_secs * 1000, edit_secs * 1000)),
+        } => {
+            return ipc::serve(
+                &home()?,
+                Collector::new(lease_secs * 1000, edit_secs * 1000),
+            );
+        }
         Command::Status => {
-            let Response::Status(s) = ipc::call(&home, Request::Status)? else {
+            let Response::Status(s) = ipc::call(&home()?, Request::Status)? else {
                 return Err(Error::invalid("Expected status"));
             };
             if cli.json {
@@ -158,7 +192,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Hook { host, files } => {
             let event = event::normalize(host, io::stdin().lock(), files)?;
-            let Response::Received(receipt) = ipc::call(&home, Request::Report(event))? else {
+            let Response::Received(receipt) = ipc::call(&home()?, Request::Report(event))? else {
                 return Err(Error::invalid("Expected receipt"));
             };
             if cli.json {
@@ -175,6 +209,7 @@ fn run(cli: Cli) -> Result<()> {
             count,
         } => (View::Who, filter, interval, count),
     };
+    let home = home()?;
     let selection = filter.resolve()?;
     let tty = io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();

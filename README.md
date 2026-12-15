@@ -43,31 +43,47 @@ The collector creates the directory with mode 0700.
 
 ### Connect agents
 
-Run the installation commands from the root of this repository. Make sure
-`birdsong` is on the PATH inherited by each agent. **Filenames are opt-in.**
-Set `BIRDSONG_FILES=1` in the environment that starts an agent to include
-checkout-relative paths for supported edits. Shell commands are never parsed
-to infer edits.
-
-**Codex**
+From the Birdsong checkout, choose one host or use `--all` for every supported
+CLI on PATH. Keep the checkout available as the local marketplace source.
 
 ```sh
-codex plugin marketplace add .
-codex plugin add birdsong@birdsong-local
+birdsong install codex
+birdsong install claude
+# Or install both in one step
+birdsong install --all
+
+birdsong plugins list
+birdsong doctor
 ```
 
-Start a new Codex session. Review and trust the plugin's hooks in `/hooks`
-before expecting signals. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
+Birdsong asks the native CLIs to install `birdsong@birdsong-local`. It
+reuses a registered marketplace. To select a checkout from elsewhere, pass
+`--source /path/to/birdsong`. A different registered source produces an
+error so you can review it in the host. Repeating installation preserves
+disabled plugins. Use the host's plugin manager for updates.
 
-**Claude Code**
+Start a new session. In [Codex](https://learn.chatgpt.com/docs/hooks),
+review and trust the Birdsong hooks in `/hooks`. In
+[Claude Code](https://code.claude.com/docs/en/hooks), check `/hooks`.
+Make sure `birdsong` is on the PATH inherited by each agent.
 
-```sh
-claude --plugin-dir ./plugins/claude/birdsong
-```
+`doctor` checks this terminal's PATH, collector connectivity and user plugins.
+It expects one or more enabled plugins. A missing second host is fine. To
+verify hook delivery, trigger a turn in the agent and look for its session
+in `birdsong who`. Host approval and the agent's environment can differ from
+what the terminal sees.
 
-For a persistent installation, use `claude plugin marketplace add .` and
-`claude plugin install birdsong@birdsong-local`. Check `/hooks` in a new
-session. See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks).
+Remove a user plugin with `birdsong uninstall codex`, `birdsong uninstall
+claude` or `birdsong uninstall --all`. Marketplace registrations and Claude
+project installations stay in place. With `--all`, both operations skip
+missing hosts and fail if none are found or any available host fails.
+Successful changes on other hosts are kept. All commands accept `--json`.
+Look under `data.plugins` on success or `error.details.plugins` for partial
+results.
+
+**Filenames are opt-in.** Set `BIRDSONG_FILES=1` in the environment that
+starts an agent to include checkout-relative paths for supported edits.
+Shell commands are never parsed to infer edits.
 
 Both packages include a `roster` skill. Hooks report observations automatically
 and return a neutral result even if the CLI or collector is absent. A plugin can
@@ -160,7 +176,8 @@ before changing the visible roster.
 
 - [Rust workspace](crates/birdsong) contains one CLI binary. `event` adapts host
   JSON, `collector` owns state, `ipc` handles the local socket and `view`
-  produces terminal and machine-readable results.
+  produces terminal and machine-readable results. The `plugins` module
+  delegates installation and inspection to the two host CLIs.
 - [Codex](plugins/codex/birdsong) and [Claude Code](plugins/claude/birdsong)
   packages carry host-specific manifests, hooks and the roster skill.
 - [Changelog](crates/birdsong/CHANGELOG.md) tracks user-facing changes.

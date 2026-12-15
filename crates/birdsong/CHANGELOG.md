@@ -16,3 +16,6 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 - Inspect recent sessions, permission requests, failures and overlapping
   edits in the terminal or with versioned JSON queries.
 - Run the foreground collector and install the two local plugins independently.
+- Install, inspect and remove user plugins through the native Codex and
+  Claude Code marketplaces. Check PATH, collector and plugin state with
+  `birdsong doctor`.
