@@ -15,6 +15,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::Code;
 use crate::event::{Harness, Host};
 use crate::ipc::{self, Request, Response};
 use crate::ui::{self, Output, Palette};
@@ -53,9 +54,9 @@ fn run(cli: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
         .spawn()
         .map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                Error::new("host_missing", format!("{cli} not found on PATH"))
+                Error::new(Code::HostMissing, format!("{cli} not found on PATH"))
             } else {
-                Error::new("host_error", format!("Cannot run {cli} ({e})"))
+                Error::new(Code::HostError, format!("Cannot run {cli} ({e})"))
             }
         })?;
     let deadline = Instant::now() + timeout;
@@ -72,7 +73,7 @@ fn run(cli: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
             if let Some(status) = child.try_wait()? {
                 if !status.success() {
                     return Err(Error::new(
-                        "host_error",
+                        Code::HostError,
                         format!(
                             "Host command failed ({status}). Run '{} {}' for details.",
                             cli,
@@ -92,7 +93,7 @@ fn run(cli: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let _ = child.kill();
     let _ = child.wait();
     Err(Error::new(
-        "host_timeout",
+        Code::HostTimeout,
         format!(
             "Timed out after {}s waiting for '{} {}'. Check 'birdsong plugins list' before retrying.",
             timeout.as_secs(),
@@ -121,7 +122,7 @@ impl Host {
         };
         let invalid = || {
             Error::new(
-                "host_output",
+                Code::HostOutput,
                 format!(
                     "Unexpected output from '{} {}'. Check your CLI version.",
                     self.executable(),
@@ -165,7 +166,7 @@ impl Host {
                 Some(true) => Ok(Installation::Enabled),
                 Some(false) => Ok(Installation::Disabled),
                 None => Err(Error::new(
-                    "host_output",
+                    Code::HostOutput,
                     "Host did not report plugin enablement",
                 )),
             },
@@ -188,7 +189,7 @@ impl Host {
                 .and_then(|p| Path::new(p).canonicalize().ok());
             if registered.as_ref() != Some(&root) {
                 return Err(Error::new(
-                    "marketplace_conflict",
+                    Code::MarketplaceConflict,
                     "birdsong-local already uses a different source. Review the host marketplace or omit --source to reuse it.",
                 ));
             }
@@ -221,7 +222,7 @@ impl Host {
         });
         if !valid || !root.join(plugin).is_dir() {
             return Err(Error::new(
-                "marketplace_missing",
+                Code::MarketplaceMissing,
                 "Run from the Birdsong checkout or pass --source DIR pointing to its root.",
             ));
         }
@@ -288,7 +289,7 @@ impl Host {
         let after = self.state()?;
         if (after == Installation::Absent) == installing {
             return Err(Error::new(
-                "verification_failed",
+                Code::VerificationFailed,
                 "Host did not confirm the change. Check 'birdsong plugins list'.",
             ));
         }
@@ -326,7 +327,7 @@ struct Check {
     state: State,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_code: Option<String>,
+    error_code: Option<Code>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recent_sessions: Option<usize>,
 }
@@ -335,7 +336,7 @@ fn check(host: Host, operation: &Operation<'_>, output: Output) -> Check {
     let mut error_code = None;
     let (state, message) = match host.apply(operation, output) {
         Ok(Installation::LegacyCodex) => {
-            error_code = Some("plugin_update_required".into());
+            error_code = Some(Code::PluginUpdateRequired);
             (State::Enabled, "Update the checkout, then run 'codex plugin add birdsong@birdsong-local'.".into())
         }
         Ok(Installation::Enabled) => (State::Enabled, match host {
@@ -346,7 +347,7 @@ fn check(host: Host, operation: &Operation<'_>, output: Output) -> Check {
         Ok(Installation::Absent) if matches!(operation, Operation::Uninstall) => (State::Absent, "User plugin absent.".into()),
         Ok(Installation::Absent) => (State::Absent, format!("No user plugin. Run 'birdsong install {}' from the Birdsong checkout.", host.executable())),
         Err(e) => {
-            let state = if e.code == "host_missing" { State::HostMissing } else { State::Unknown };
+            let state = if e.code == Code::HostMissing { State::HostMissing } else { State::Unknown };
             error_code = Some(e.code);
             (state, e.message)
         }
@@ -436,7 +437,7 @@ fn render(title: &str, checks: &[Check], doctor: Option<&Doctor>, palette: Palet
                 ui::sessions(s.sessions),
                 ui::duration(s.lease_ms)
             ),
-            Err(err) if err.code == "unavailable" => format!(
+            Err(err) if err.code == Code::Unavailable => format!(
                 "  {bold}Collector  {bold:#}  {bad}Unreachable{bad:#}  ·  Run {bold}birdsong serve{bold:#} with the same BIRDSONG_HOME."
             ),
             Err(err) => format!(
@@ -528,9 +529,9 @@ fn report(
             return emit(&data);
         }
         let code = if doctor.is_some() {
-            "doctor_failed"
+            Code::DoctorFailed
         } else {
-            "plugin_error"
+            Code::PluginError
         };
         let mut error = Error::new(
             code,
@@ -565,7 +566,7 @@ mod tests {
     fn stalled_host_is_bounded_even_when_it_closes_stdout() {
         for command in ["exec /bin/sleep 5", "exec /bin/sleep 5 >&-"] {
             let err = run("/bin/sh", &["-c", command], Duration::from_millis(100)).unwrap_err();
-            assert_eq!(err.code, "host_timeout");
+            assert_eq!(err.code, Code::HostTimeout);
         }
     }
 }

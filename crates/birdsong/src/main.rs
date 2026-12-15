@@ -4,6 +4,7 @@
 //! Local collector, host hook adapter and read-only presence queries.
 
 mod collector;
+mod error;
 mod event;
 mod identity;
 mod ipc;
@@ -17,50 +18,15 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 
 use collector::{Collector, Row};
+use error::{Code, Error, Result};
 use event::{Harness, Host, Workspace};
 use ipc::{Request, Response};
 use ui::Output;
 use view::{Filter, Roster, Selection, View};
-
-type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Error {
-    code: String,
-    message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    details: Option<serde_json::Value>,
-}
-
-impl Error {
-    fn new(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            code: code.to_owned(),
-            message: message.into(),
-            details: None,
-        }
-    }
-    fn invalid(message: &str) -> Self {
-        Self::new("invalid_input", message)
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(value: io::Error) -> Self {
-        Self::new(
-            if value.kind() == io::ErrorKind::BrokenPipe {
-                "broken_pipe"
-            } else {
-                "io"
-            },
-            value.to_string(),
-        )
-    }
-}
 
 #[derive(Parser)]
 #[command(
@@ -334,7 +300,7 @@ fn main() -> ExitCode {
         Err(err) if err.use_stderr() && std::env::args_os().any(|arg| arg == "--json") => {
             eprintln!(
                 "{}",
-                json!({"version":1,"ok":false,"error":{"code":"usage","message":err.to_string()}})
+                json!({"version":1,"ok":false,"error":{"code":Code::Usage,"message":err.to_string()}})
             );
             return ExitCode::from(2);
         }
@@ -344,27 +310,9 @@ fn main() -> ExitCode {
     let status = matches!(cli.command, Command::Status);
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) if err.code == "broken_pipe" => ExitCode::SUCCESS,
+        Err(err) if err.code == Code::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
-            if output.json {
-                eprintln!("{}", json!({"version":1,"ok":false,"error":err}));
-            } else if matches!(err.code.as_str(), "doctor_failed" | "plugin_error") {
-                eprintln!("{}", err.message);
-            } else {
-                let palette = output.palette(io::stderr());
-                let bad = palette.bad();
-                if status {
-                    let title = palette.title("Status");
-                    let label = if err.code == "unavailable" {
-                        "Unreachable"
-                    } else {
-                        "Check failed"
-                    };
-                    eprintln!("{title}    {bad}{label}{bad:#}\n\n{}", err.message);
-                } else {
-                    eprintln!("{bad}Birdsong  /  Error{bad:#}    {}", err.message);
-                }
-            }
+            ui::error(&err, output, status);
             ExitCode::FAILURE
         }
     }

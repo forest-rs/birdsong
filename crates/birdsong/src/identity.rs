@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use crate::Code;
 use crate::{Error, Result};
 
 const KEY_FILE: &str = "identity.key";
@@ -33,7 +34,7 @@ impl Identity {
             || meta.len() != 32
         {
             return Err(Error::new(
-                "identity_key",
+                Code::IdentityKey,
                 "Expected a private collector directory and a 32-byte identity.key file (mode 0600).",
             ));
         }

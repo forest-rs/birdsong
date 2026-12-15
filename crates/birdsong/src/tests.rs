@@ -133,7 +133,7 @@ fn invalid_payloads_fail_without_repeating_raw_text() {
     let unknown = br#"{"hook_event_name":"private-data","session_id":"s","cwd":"/"}"#;
     for bytes in [unknown.as_slice(), b"private-data"] {
         let err = event::normalize(&Identity::TEST, Host::Claude, bytes, false).unwrap_err();
-        assert_eq!(err.code, "invalid_input");
+        assert_eq!(err.code, Code::InvalidInput);
         assert!(!err.message.contains("private-data"));
     }
 }
@@ -162,7 +162,7 @@ fn capacity_rejection_keeps_the_current_session_and_existing_entries() {
     let mut edit = signal(Host::Claude, "PostToolUse", true);
     edit.session.id = "0000000000000000".into();
     let before = store.status(1);
-    assert_eq!(store.apply(edit, 1).unwrap_err().code, "capacity");
+    assert_eq!(store.apply(edit, 1).unwrap_err().code, Code::Capacity);
     let after = store.status(1);
     assert_eq!(before.sequence, after.sequence);
     assert_eq!(before.entries, after.entries);
@@ -286,7 +286,7 @@ fn invalid_reports_reject_the_entire_event_without_echoing_payloads() {
         let mut input = report_input();
         input[field] = value;
         let err = report(&input, true).unwrap_err();
-        assert_eq!(err.code, "invalid_input");
+        assert_eq!(err.code, Code::InvalidInput);
         assert!(!err.message.contains("private"));
     }
     for raw in [

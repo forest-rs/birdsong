@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::Code;
 use crate::Error;
 
 const VERSION: u32 = 1;
@@ -38,7 +39,7 @@ impl From<DecodeError> for Error {
             DecodeError::Invalid => return Self::invalid("Invalid Birdsong socket message"),
         };
         Self::new(
-            "protocol_mismatch",
+            Code::ProtocolMismatch,
             format!(
                 "Incompatible Birdsong socket protocol ({peer}, expected v{VERSION}). Update the CLI and restart birdsong serve."
             ),

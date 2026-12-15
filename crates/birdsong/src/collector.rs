@@ -11,6 +11,7 @@ use ruthere::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::Code;
 use crate::event::{Event, Harness, MAX_FILES, Phase, Session, Signal, Workspace, valid_file};
 use crate::{Error, Result};
 
@@ -152,7 +153,7 @@ impl Collector {
                     .count();
             if self.store.len() - removed + extra > MAX_ENTRIES {
                 return Err(Error::new(
-                    "capacity",
+                    Code::Capacity,
                     "Presence capacity reached. Wait for leases to expire.",
                 ));
             }

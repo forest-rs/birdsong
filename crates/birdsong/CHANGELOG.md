@@ -29,6 +29,9 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ### Changed
 
+- Use typed error codes. A stopped collector now reports `unavailable` in
+  combined watch mode too. The `listener` code remains for listener failures.
+  A newer peer's unrecognized code maps to `unknown` with its message intact.
 - Extend terminal colors to status, doctor, setup, plugin checks and errors.
   Doctor flags the old Codex plugin and shows recent sessions separately
   from installation state. Its JSON adds optional per-host `recent_sessions`.

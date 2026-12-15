@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::Code;
 use crate::collector::{Collector, Receipt, Row, Status};
 use crate::event::{Event, Workspace};
 use crate::identity::Identity;
@@ -44,7 +45,7 @@ pub(crate) enum Response {
 
 fn timeout() -> Error {
     Error::new(
-        "timeout",
+        Code::Timeout,
         "Collector request timed out. Check birdsong status and retry.",
     )
 }
@@ -75,7 +76,7 @@ fn send(stream: &mut UnixStream, message: &impl Serialize) -> Result<()> {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         let n = stream.write(rest).map_err(socket_error)?;
         if n == 0 {
-            return Err(Error::new("io", "Collector connection closed"));
+            return Err(Error::new(Code::Io, "Collector connection closed"));
         }
         rest = &rest[n..];
     }
@@ -113,7 +114,7 @@ pub(crate) fn identity(home: &Path) -> Result<Identity> {
     call(home, Request::Status)?;
     Identity::read(home)?.ok_or_else(|| {
         Error::new(
-            "identity_key",
+            Code::IdentityKey,
             "Missing identity.key. Restart the collector to initialize a new identity.",
         )
     })
@@ -122,7 +123,7 @@ pub(crate) fn identity(home: &Path) -> Result<Identity> {
 pub(crate) fn call(home: &Path, request: Request) -> Result<Response> {
     let mut stream = UnixStream::connect(home.join(SOCKET)).map_err(|e| {
         Error::new(
-            "unavailable",
+            Code::Unavailable,
             format!(
                 "Cannot reach collector ({e}). Run birdsong serve with the same BIRDSONG_HOME."
             ),
@@ -187,14 +188,14 @@ fn dispatch(request: Request, tx: &SyncSender<Work>, deadline: Instant) -> Resul
         deadline,
     })
     .map_err(|e| match e {
-        TrySendError::Full(_) => Error::new("busy", "Collector queue full. Retry shortly."),
-        TrySendError::Disconnected(_) => Error::new("unavailable", "Collector stopped"),
+        TrySendError::Full(_) => Error::new(Code::Busy, "Collector queue full. Retry shortly."),
+        TrySendError::Disconnected(_) => Error::new(Code::Unavailable, "Collector stopped"),
     })?;
     response
         .recv_timeout(remaining(deadline)?)
         .map_err(|e| match e {
             RecvTimeoutError::Timeout => timeout(),
-            RecvTimeoutError::Disconnected => Error::new("unavailable", "Collector stopped"),
+            RecvTimeoutError::Disconnected => Error::new(Code::Unavailable, "Collector stopped"),
         })
 }
 
@@ -225,7 +226,7 @@ pub(crate) struct LocalWatch(SyncSender<Work>);
 impl LocalWatch {
     pub(crate) fn rows(&self, scope: Option<Workspace>) -> Result<Vec<Row>> {
         let (reply, response) = mpsc::channel();
-        let stopped = || Error::new("listener", "Collector stopped");
+        let stopped = || Error::new(Code::Unavailable, "Collector stopped");
         self.0
             .send(Work::Sample(scope, reply))
             .map_err(|_| stopped())?;
@@ -257,7 +258,7 @@ pub(crate) fn prepare(home: &Path) -> Result<BoundHome> {
         .open(home.join("collector.lock"))?;
     lock.try_lock().map_err(|_| {
         Error::new(
-            "busy",
+            Code::Busy,
             "Cannot lock collector directory. Is Birdsong already running?",
         )
     })?;
@@ -335,7 +336,7 @@ pub(crate) fn serve(
             }
             Err(RecvTimeoutError::Timeout) => continue,
             Ok(Work::ListenerStopped) | Err(RecvTimeoutError::Disconnected) => {
-                return Err(Error::new("listener", "Listener stopped"));
+                return Err(Error::new(Code::Listener, "Listener stopped"));
             }
         }
     }
@@ -348,8 +349,8 @@ mod tests {
     #[test]
     fn timeouts_have_a_stable_code() {
         for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
-            assert_eq!(socket_error(io::Error::from(kind)).code, "timeout");
+            assert_eq!(socket_error(io::Error::from(kind)).code, Code::Timeout);
         }
-        assert_eq!(remaining(Instant::now()).unwrap_err().code, "timeout");
+        assert_eq!(remaining(Instant::now()).unwrap_err().code, Code::Timeout);
     }
 }

@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal};
 
 use clap::builder::styling::{AnsiColor, Style};
 
+use crate::Code;
 use crate::collector::Status;
 use crate::event::Host;
 
@@ -146,4 +147,29 @@ pub(crate) fn status(s: &Status, output: Output) -> String {
         .unwrap();
     }
     text
+}
+
+pub(crate) fn error(err: &crate::Error, output: Output, status: bool) {
+    if output.json {
+        eprintln!(
+            "{}",
+            serde_json::json!({"version":1,"ok":false,"error":err})
+        );
+    } else if matches!(err.code, Code::DoctorFailed | Code::PluginError) {
+        eprintln!("{}", err.message);
+    } else {
+        let palette = output.palette(io::stderr());
+        let bad = palette.bad();
+        if status {
+            let title = palette.title("Status");
+            let label = if err.code == Code::Unavailable {
+                "Unreachable"
+            } else {
+                "Check failed"
+            };
+            eprintln!("{title}    {bad}{label}{bad:#}\n\n{}", err.message);
+        } else {
+            eprintln!("{bad}Birdsong  /  Error{bad:#}    {}", err.message);
+        }
+    }
 }
