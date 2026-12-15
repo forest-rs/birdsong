@@ -15,8 +15,9 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::event::Host;
+use crate::event::{Harness, Host};
 use crate::ipc::{self, Request, Response};
+use crate::ui::{self, Output, Palette};
 use crate::{Error, Result, emit};
 
 const MARKET: &str = "birdsong-local";
@@ -149,17 +150,20 @@ impl Host {
         }
     }
 
-    fn state(self) -> Result<State> {
+    fn state(self) -> Result<Installation> {
         // A Claude project plugin may share the ID of the user installation.
         let row = self.list(false)?.into_iter().find(|row| match self {
             Self::Codex => row["pluginId"] == ID,
             Self::Claude => row["id"] == ID && row["scope"] == "user",
         });
         match row {
-            None => Ok(State::Absent),
+            None => Ok(Installation::Absent),
             Some(row) => match row["enabled"].as_bool() {
-                Some(true) => Ok(State::Enabled),
-                Some(false) => Ok(State::Disabled),
+                Some(true) if self == Self::Codex && row["version"] == "0.1.0" => {
+                    Ok(Installation::LegacyCodex)
+                }
+                Some(true) => Ok(Installation::Enabled),
+                Some(false) => Ok(Installation::Disabled),
                 None => Err(Error::new(
                     "host_output",
                     "Host did not report plugin enablement",
@@ -233,10 +237,11 @@ impl Host {
         Ok(())
     }
 
-    fn apply(self, operation: &Operation<'_>, show_progress: bool) -> Result<State> {
+    fn apply(self, operation: &Operation<'_>, output: Output) -> Result<Installation> {
         let progress = |step: &str| {
-            if show_progress {
-                let _ = writeln!(io::stderr(), "{}  ·  {step}…", self.label());
+            if !output.json {
+                let style = output.palette(io::stderr()).host(self);
+                let _ = writeln!(io::stderr(), "{style}{}{style:#}  ·  {step}…", self.label());
             }
         };
         progress("Checking Birdsong");
@@ -244,16 +249,16 @@ impl Host {
         let installing = match operation {
             Operation::Inspect => return Ok(state),
             Operation::Install(source) => {
-                if state == State::Absent || source.is_some() {
+                if state == Installation::Absent || source.is_some() {
                     progress("Checking birdsong-local");
                     self.ensure_market(*source, progress)?;
                 }
-                if state != State::Absent {
+                if state != Installation::Absent {
                     return Ok(state);
                 }
                 true
             }
-            Operation::Uninstall if state == State::Absent => return Ok(state),
+            Operation::Uninstall if state == Installation::Absent => return Ok(state),
             Operation::Uninstall => false,
         };
         progress(if installing {
@@ -281,7 +286,7 @@ impl Host {
         )?;
         progress("Verifying plugin state");
         let after = self.state()?;
-        if (after == State::Absent) == installing {
+        if (after == Installation::Absent) == installing {
             return Err(Error::new(
                 "verification_failed",
                 "Host did not confirm the change. Check 'birdsong plugins list'.",
@@ -295,6 +300,14 @@ enum Operation<'a> {
     Inspect,
     Install(Option<&'a Path>),
     Uninstall,
+}
+
+#[derive(PartialEq)]
+enum Installation {
+    Absent,
+    Disabled,
+    Enabled,
+    LegacyCodex,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -314,51 +327,49 @@ struct Check {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_sessions: Option<usize>,
 }
 
-fn check(host: Host, operation: &Operation<'_>, show_progress: bool) -> Check {
-    match host.apply(operation, show_progress) {
-        Ok(state) => {
-            let message = match state {
-                State::Enabled => match host {
-                    Host::Codex => "Installed and enabled. Review and trust Birdsong in /hooks in a new Codex session.".into(),
-                    Host::Claude => "Installed and enabled. Check /hooks in a new Claude Code session.".into(),
-                },
-                State::Disabled => "Installed but disabled. Enable Birdsong in the host if desired.".into(),
-                State::Absent if matches!(operation, Operation::Uninstall) => "User plugin absent.".into(),
-                State::Absent => format!("No user plugin. Run 'birdsong install {}' from the Birdsong checkout.", host.executable()),
-                _ => unreachable!(),
-            };
-            Check {
-                host,
-                state,
-                message,
-                error_code: None,
-            }
+fn check(host: Host, operation: &Operation<'_>, output: Output) -> Check {
+    let mut error_code = None;
+    let (state, message) = match host.apply(operation, output) {
+        Ok(Installation::LegacyCodex) => {
+            error_code = Some("plugin_update_required".into());
+            (State::Enabled, "Update the checkout, then run 'codex plugin add birdsong@birdsong-local'.".into())
         }
-        Err(e) => Check {
-            host,
-            state: if e.code == "host_missing" {
-                State::HostMissing
-            } else {
-                State::Unknown
-            },
-            error_code: Some(e.code),
-            message: e.message,
-        },
+        Ok(Installation::Enabled) => (State::Enabled, match host {
+            Host::Codex => "Installed and enabled. Review and trust Birdsong in /hooks in a new Codex session.".into(),
+            Host::Claude => "Installed and enabled. Check /hooks in a new Claude Code session.".into(),
+        }),
+        Ok(Installation::Disabled) => (State::Disabled, "Installed but disabled. Enable Birdsong in the host if desired.".into()),
+        Ok(Installation::Absent) if matches!(operation, Operation::Uninstall) => (State::Absent, "User plugin absent.".into()),
+        Ok(Installation::Absent) => (State::Absent, format!("No user plugin. Run 'birdsong install {}' from the Birdsong checkout.", host.executable())),
+        Err(e) => {
+            let state = if e.code == "host_missing" { State::HostMissing } else { State::Unknown };
+            error_code = Some(e.code);
+            (state, e.message)
+        }
+    };
+    Check {
+        host,
+        state,
+        message,
+        error_code,
+        recent_sessions: None,
     }
 }
 
-pub(crate) fn install(targets: Targets, source: Option<&Path>, json: bool) -> Result<()> {
-    report(targets.host, Operation::Install(source), None, json)
+pub(crate) fn install(targets: Targets, source: Option<&Path>, output: Output) -> Result<()> {
+    report(targets.host, Operation::Install(source), None, output)
 }
 
-pub(crate) fn uninstall(targets: Targets, json: bool) -> Result<()> {
-    report(targets.host, Operation::Uninstall, None, json)
+pub(crate) fn uninstall(targets: Targets, output: Output) -> Result<()> {
+    report(targets.host, Operation::Uninstall, None, output)
 }
 
-pub(crate) fn inspect(home: Option<&Path>, json: bool) -> Result<()> {
-    report(None, Operation::Inspect, home, json)
+pub(crate) fn inspect(home: Option<&Path>, output: Output) -> Result<()> {
+    report(None, Operation::Inspect, home, output)
 }
 
 // Hooks invoke birdsong by name, even when the operator used an absolute path.
@@ -376,72 +387,174 @@ fn on_path() -> bool {
         .is_some_and(|p| p == exe)
 }
 
+struct Doctor {
+    on_path: bool,
+    collector: Result<crate::collector::Status>,
+}
+
+fn diagnose(home: &Path, checks: &mut [Check]) -> Doctor {
+    let collector = ipc::call(home, Request::Status).and_then(|response| match response {
+        Response::Status(status) => Ok(status),
+        _ => Err(Error::invalid("Expected collector status")),
+    });
+    // This second sample is optional. A failed roster read is not evidence
+    // of zero sessions. A session can also appear in multiple workspaces.
+    if collector.is_ok()
+        && let Ok(Response::Roster(rows)) = ipc::call(home, Request::Roster(None))
+    {
+        for check in checks {
+            let sessions: std::collections::BTreeSet<_> = rows
+                .iter()
+                .map(|row| &row.session)
+                .filter(|session| session.host == Harness::Builtin(check.host))
+                .collect();
+            check.recent_sessions = Some(sessions.len());
+        }
+    }
+    Doctor {
+        on_path: on_path(),
+        collector,
+    }
+}
+
+fn render(title: &str, checks: &[Check], doctor: Option<&Doctor>, palette: Palette) -> String {
+    let good = palette.good();
+    let bad = palette.bad();
+    let warn = palette.warn();
+    let dim = palette.muted();
+    let bold = palette.bold();
+    let mut lines = vec![palette.title(title), String::new()];
+    if let Some(d) = doctor {
+        lines.push(if d.on_path {
+            format!("  {bold}CLI        {bold:#}  {good}On PATH{good:#}")
+        } else {
+            format!("  {bold}CLI        {bold:#}  {bad}Check PATH{bad:#}  ·  Add this executable before starting agents.")
+        });
+        lines.push(match &d.collector {
+            Ok(s) => format!(
+                "  {bold}Collector  {bold:#}  {good}Online{good:#}  ·  {}  ·  {} lease",
+                ui::sessions(s.sessions),
+                ui::duration(s.lease_ms)
+            ),
+            Err(err) if err.code == "unavailable" => format!(
+                "  {bold}Collector  {bold:#}  {bad}Unreachable{bad:#}  ·  Run {bold}birdsong serve{bold:#} with the same BIRDSONG_HOME."
+            ),
+            Err(err) => format!(
+                "  {bold}Collector  {bold:#}  {bad}Check failed{bad:#}\n               {}",
+                err.message
+            ),
+        });
+        lines.push(String::new());
+    }
+    for c in checks {
+        let host = palette.host(c.host);
+        let (tone, label) = match c.state {
+            State::Enabled if c.error_code.is_some() => (warn, "Update needed"),
+            State::Enabled => (good, "Installed and enabled"),
+            State::Disabled => (warn, "Disabled"),
+            State::Absent => (dim, "Not installed"),
+            State::HostMissing => (dim, "Host missing"),
+            State::Unknown => (bad, "Check failed"),
+        };
+        let mut line = format!(
+            "  {host}{:<11}{host:#}  {tone}{label}{tone:#}",
+            c.host.label()
+        );
+        match c.recent_sessions {
+            Some(0) if c.state == State::Enabled => {
+                line.push_str(&format!("  ·  {warn}No recent sessions{warn:#}"));
+            }
+            Some(n) if n > 0 => line.push_str(&format!("  ·  {} on roster", ui::sessions(n))),
+            None if doctor.is_some_and(|d| d.collector.is_ok()) => {
+                line.push_str("  ·  Roster unavailable");
+            }
+            _ => {}
+        }
+        lines.push(line);
+        if c.state != State::Enabled || c.error_code.is_some() {
+            lines.push(format!("               {}", c.message));
+        }
+    }
+    if checks.iter().any(|c| {
+        c.state == State::Enabled
+            && (c.recent_sessions.unwrap_or_default() == 0 || c.error_code.is_some())
+    }) {
+        lines.push(format!("\nReview {bold}/hooks{bold:#} in a new session. After a turn, run {bold}birdsong who --repo .{bold:#}"));
+    } else if doctor.is_some() && !checks.iter().any(|c| c.state == State::Enabled) {
+        lines.push(format!("\n{bad}No enabled user plugin found.{bad:#}"));
+    }
+    lines.join("\n")
+}
+
 fn report(
     target: Option<Host>,
     operation: Operation<'_>,
     home: Option<&Path>,
-    json: bool,
+    output: Output,
 ) -> Result<()> {
-    let checks: Vec<_> = HOSTS
+    let mut checks: Vec<_> = HOSTS
         .into_iter()
         .filter(|&host| target.is_none_or(|t| host == t))
-        .map(|host| check(host, &operation, !json))
+        .map(|host| check(host, &operation, output))
         .collect();
-    let mut lines = Vec::new();
-    let mut data = json!({"plugins":checks});
-    let mut failed = checks.iter().any(|c| c.state == State::Unknown)
+    let doctor = home.map(|path| diagnose(path, &mut checks));
+    let failed = checks.iter().any(|c| c.state == State::Unknown)
         || (!matches!(operation, Operation::Inspect)
-            && checks.iter().all(|c| c.state == State::HostMissing));
-    if let Some(home) = home {
-        let found = on_path();
-        data["cli_on_path"] = json!(found);
-        if found {
-            lines.push("Birdsong CLI found on PATH.".into());
-        } else {
-            lines.push("Add this Birdsong executable to PATH before starting agents.".into());
-            failed = true;
+            && checks.iter().all(|c| c.state == State::HostMissing))
+        || doctor.as_ref().is_some_and(|d| {
+            !d.on_path
+                || d.collector.is_err()
+                || !checks.iter().any(|c| c.state == State::Enabled)
+                || checks
+                    .iter()
+                    .any(|c| c.state == State::Enabled && c.error_code.is_some())
+        });
+    let title = match operation {
+        Operation::Inspect if doctor.is_some() => "Doctor",
+        Operation::Inspect => "Plugins",
+        Operation::Install(_) => "Install",
+        Operation::Uninstall => "Uninstall",
+    };
+    if output.json || failed {
+        let mut data = json!({"plugins":checks});
+        if let Some(d) = &doctor {
+            data["cli_on_path"] = json!(d.on_path);
+            data["collector"] = match &d.collector {
+                Ok(s) => json!({"online":true, "status":s}),
+                Err(err) => json!({"online":false, "error":err}),
+            };
         }
-        match ipc::call(home, Request::Status) {
-            Ok(Response::Status(s)) => {
-                lines.push(format!(
-                    "Collector online  ·  {} sessions  ·  {}s lease",
-                    s.sessions,
-                    s.lease_ms / 1000
-                ));
-                data["collector"] = json!({"online":true, "status":s});
-            }
-            result => {
-                let err = result
-                    .err()
-                    .unwrap_or_else(|| Error::invalid("Expected collector status"));
-                lines.push(err.message.clone());
-                data["collector"] = json!({"online":false, "error":err});
-                failed = true;
-            }
+        if !failed {
+            return emit(&data);
         }
-        if !checks.iter().any(|c| c.state == State::Enabled) {
-            lines.push("No enabled user plugin found.".into());
-            failed = true;
-        }
-    }
-    for c in checks {
-        lines.push(format!("{}  ·  {}", c.host.label(), c.message));
-    }
-    if failed {
-        let code = if home.is_some() {
+        let code = if doctor.is_some() {
             "doctor_failed"
         } else {
             "plugin_error"
         };
-        let mut error = Error::new(code, lines.join("\n"));
+        let mut error = Error::new(
+            code,
+            render(
+                title,
+                &checks,
+                doctor.as_ref(),
+                output.palette(io::stderr()),
+            ),
+        );
         error.details = Some(data);
-        Err(error)
-    } else if json {
-        emit(&data)
-    } else {
-        writeln!(io::stdout(), "{}", lines.join("\n"))?;
-        Ok(())
+        return Err(error);
     }
+    writeln!(
+        io::stdout(),
+        "{}",
+        render(
+            title,
+            &checks,
+            doctor.as_ref(),
+            output.palette(io::stdout())
+        )
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

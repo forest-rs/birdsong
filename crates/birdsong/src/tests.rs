@@ -4,6 +4,7 @@
 //! Deterministic actor and lease scenarios using a logical clock.
 
 use super::*;
+use clap::CommandFactory;
 use event::{Event, Harness, Host, Phase};
 use identity::Identity;
 use serde_json::json;

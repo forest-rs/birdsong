@@ -8,6 +8,7 @@ mod event;
 mod identity;
 mod ipc;
 mod plugins;
+mod ui;
 mod view;
 
 use std::io::{self, IsTerminal, Write};
@@ -15,13 +16,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use collector::{Collector, Row};
 use event::{Harness, Host, Workspace};
 use ipc::{Request, Response};
+use ui::Output;
 use view::{Filter, Roster, Selection, View};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -67,24 +69,13 @@ impl From<io::Error> for Error {
     after_help = "Run 'birdsong serve --watch' for a collector and live roster in one terminal. Agents can query 'birdsong who --repo . --json'."
 )]
 struct Cli {
-    /// Emit versioned JSON. Watch writes one object per sample.
-    #[arg(long, global = true)]
-    json: bool,
-    /// Roster colors. Auto respects `NO_COLOR` and disables color in pipes.
-    #[arg(long, global = true, value_enum, default_value = "auto")]
-    color: Color,
+    #[command(flatten)]
+    output: Output,
     /// Private collector directory. Defaults to ~/.birdsong.
     #[arg(long, global = true, env = "BIRDSONG_HOME", value_name = "DIR")]
     home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum Color {
-    Auto,
-    Always,
-    Never,
 }
 
 #[derive(Subcommand)]
@@ -198,14 +189,15 @@ fn publish(home: &Path, event: event::Event, json: bool) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let output = cli.output;
     let home = || collector_home(cli.home);
     let (view, filter, interval, count) = match cli.command {
         Command::Install { targets, source } => {
-            return plugins::install(targets, source.as_deref(), cli.json);
+            return plugins::install(targets, source.as_deref(), output);
         }
-        Command::Uninstall(targets) => return plugins::uninstall(targets, cli.json),
-        Command::Plugins(plugins::Plugins::List) => return plugins::inspect(None, cli.json),
-        Command::Doctor => return plugins::inspect(Some(&home()?), cli.json),
+        Command::Uninstall(targets) => return plugins::uninstall(targets, output),
+        Command::Plugins(plugins::Plugins::List) => return plugins::inspect(None, output),
+        Command::Doctor => return plugins::inspect(Some(&home()?), output),
         Command::Serve {
             lease_secs,
             edit_secs,
@@ -226,8 +218,7 @@ fn run(cli: Cli) -> Result<()> {
                         selection,
                         display.interval.unwrap_or(DEFAULT_INTERVAL),
                         display.count,
-                        cli.json,
-                        cli.color,
+                        output,
                         |scope| local.rows(scope),
                     )
                 })
@@ -237,6 +228,12 @@ fn run(cli: Cli) -> Result<()> {
             return ipc::serve(
                 home,
                 Collector::new(lease_secs * 1000, edit_secs * 1000),
+                |socket| {
+                    let palette = output.palette(io::stderr());
+                    let title = palette.title("Collector");
+                    let ok = palette.good();
+                    eprintln!("{title}    {ok}Listening{ok:#} on {}", socket.display());
+                },
                 render,
             );
         }
@@ -244,22 +241,10 @@ fn run(cli: Cli) -> Result<()> {
             let Response::Status(s) = ipc::call(&home()?, Request::Status)? else {
                 return Err(Error::invalid("Expected status"));
             };
-            if cli.json {
+            if output.json {
                 return emit(&s);
             }
-            writeln!(
-                io::stdout(),
-                "Birdsong  /  online for {}s\nsessions {}  ·  entries {}  ·  {}s lease  ·  {}s edit window\n{} recorded  ·  {} refreshed  ·  {} expired  ·  {} retracted",
-                s.uptime_ms / 1000,
-                s.sessions,
-                s.entries,
-                s.lease_ms / 1000,
-                s.edit_window_ms / 1000,
-                s.recorded,
-                s.refreshed,
-                s.expired,
-                s.retracted
-            )?;
+            writeln!(io::stdout(), "{}", ui::status(&s, output))?;
             return Ok(());
         }
         Command::Hook { host, sharing } => {
@@ -270,7 +255,7 @@ fn run(cli: Cli) -> Result<()> {
                 io::stdin().lock(),
                 sharing.files,
             )?;
-            return publish(&home, event, cli.json);
+            return publish(&home, event, output.json);
         }
         Command::Report { host, sharing } => {
             let home = home()?;
@@ -280,7 +265,7 @@ fn run(cli: Cli) -> Result<()> {
                 io::stdin().lock(),
                 sharing.files,
             )?;
-            return publish(&home, event, cli.json);
+            return publish(&home, event, output.json);
         }
         Command::Who(filter) => (View::Who, filter, 0, Some(1)),
         Command::Attention(filter) => (View::Attention, filter, 0, Some(1)),
@@ -298,8 +283,7 @@ fn run(cli: Cli) -> Result<()> {
         filter.resolve(&ipc::identity(&home)?)?,
         interval,
         count,
-        cli.json,
-        cli.color,
+        output,
         |scope| {
             let Response::Roster(rows) = ipc::call(&home, Request::Roster(scope))? else {
                 return Err(Error::invalid("Expected a roster"));
@@ -314,23 +298,18 @@ fn show(
     selection: Selection,
     interval: u64,
     count: Option<u64>,
-    json: bool,
-    color: Color,
+    output: Output,
     rows: impl Fn(Option<Workspace>) -> Result<Vec<Row>>,
 ) -> Result<()> {
     let tty = io::stdout().is_terminal();
-    let color = match color {
-        Color::Auto => tty && std::env::var_os("NO_COLOR").is_none(),
-        Color::Always => true,
-        Color::Never => false,
-    };
+    let palette = output.palette(io::stdout());
     for n in 1.. {
         let roster = Roster::select(
             rows(selection.workspace.clone())?,
             view,
             selection.file.as_deref(),
         );
-        if json {
+        if output.json {
             emit(&roster)?;
         } else {
             let prefix = if tty && interval > 0 {
@@ -338,7 +317,7 @@ fn show(
             } else {
                 ""
             };
-            write!(io::stdout(), "{prefix}{}", roster.render(color))?;
+            write!(io::stdout(), "{prefix}{}", roster.render(palette))?;
         }
         io::stdout().flush()?;
         if count == Some(n) {
@@ -361,15 +340,30 @@ fn main() -> ExitCode {
         }
         Err(err) => err.exit(),
     };
-    let json = cli.json;
+    let output = cli.output;
+    let status = matches!(cli.command, Command::Status);
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.code == "broken_pipe" => ExitCode::SUCCESS,
         Err(err) => {
-            if json {
+            if output.json {
                 eprintln!("{}", json!({"version":1,"ok":false,"error":err}));
+            } else if matches!(err.code.as_str(), "doctor_failed" | "plugin_error") {
+                eprintln!("{}", err.message);
             } else {
-                eprintln!("{}: {}", Cli::command().get_name(), err.message);
+                let palette = output.palette(io::stderr());
+                let bad = palette.bad();
+                if status {
+                    let title = palette.title("Status");
+                    let label = if err.code == "unavailable" {
+                        "Unreachable"
+                    } else {
+                        "Check failed"
+                    };
+                    eprintln!("{title}    {bad}{label}{bad:#}\n\n{}", err.message);
+                } else {
+                    eprintln!("{bad}Birdsong  /  Error{bad:#}    {}", err.message);
+                }
             }
             ExitCode::FAILURE
         }

@@ -272,6 +272,7 @@ pub(crate) fn prepare(home: &Path) -> Result<BoundHome> {
 pub(crate) fn serve(
     home: BoundHome,
     mut store: Collector,
+    ready: impl FnOnce(&Path),
     watch: Option<impl FnOnce(LocalWatch) -> Result<()> + Send + 'static>,
 ) -> Result<()> {
     let socket = home.socket;
@@ -296,7 +297,7 @@ pub(crate) fn serve(
             let _ = sender.send(Work::WatchStopped(result));
         });
     } else {
-        eprintln!("Birdsong listening on {}", socket.display());
+        ready(&socket);
     }
     listen(listener, tx)?;
     loop {

@@ -233,3 +233,35 @@ IFS= read -r first < progress
     let summary = String::from_utf8(output.stdout).unwrap();
     assert_eq!(summary.matches("Installed and enabled").count(), 2);
 }
+
+#[test]
+fn doctor_flags_the_old_codex_manifest_and_keeps_json_plain() {
+    let hosts = Hosts::new();
+    hosts.host(
+        "codex",
+        r#"#!/bin/sh
+echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"version":"0.1.0"}]}'
+"#,
+    );
+    let report = hosts.run(&["doctor", "--color", "always"], 1);
+    let codex = &report["error"]["details"]["plugins"][0];
+    assert_eq!(codex["state"], "enabled");
+    assert_eq!(codex["error_code"], "plugin_update_required");
+    assert!(codex.get("recent_sessions").is_none());
+    assert!(!report.to_string().contains("\\u001b"));
+    for mode in ["always", "never"] {
+        let output = Command::new(CLI)
+            .current_dir(&hosts.0)
+            .env("PATH", &hosts.0)
+            .env("BIRDSONG_HOME", hosts.0.join("collector"))
+            .args(["doctor", "--color", mode])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.contains('\x1b'), mode == "always");
+        assert!(stderr.contains("Unreachable") && stderr.contains("Update needed"));
+        assert!(stderr.contains("codex plugin add birdsong@birdsong-local"));
+    }
+}

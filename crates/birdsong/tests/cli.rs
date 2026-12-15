@@ -583,3 +583,54 @@ fn roster_colors_are_optional_and_never_enter_json() {
         3
     );
 }
+
+#[test]
+fn status_and_doctor_distinguish_setup_from_recent_activity() {
+    let mut f = Fixture::new();
+    f.start();
+    symlink(CLI, f.root.join("birdsong")).unwrap();
+    let codex = f.root.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"version":"0.1.1"}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let render = |args: &[&str]| {
+        let output = f
+            .command()
+            .env("PATH", &f.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if args.contains(&"--json") {
+            assert!(output.stderr.is_empty());
+        }
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for args in [&["status"][..], &["doctor"], &["plugins", "list"]] {
+        let mut cmd = args.to_vec();
+        assert!(!render(&cmd).contains('\x1b'));
+        cmd.extend(["--color", "always"]);
+        assert!(render(&cmd).contains("\x1b["));
+        cmd.push("--json");
+        let response: Value = serde_json::from_str(&render(&cmd)).unwrap();
+        assert!(!response.to_string().contains("\\u001b"));
+    }
+    let status = render(&["status", "--color", "never"]);
+    assert!(status.contains("0 sessions") && status.contains("birdsong doctor"));
+    assert!(status.contains("5m session lease") && status.contains("1m edit window"));
+    let setup = render(&["doctor"]);
+    assert!(setup.contains("Installed and enabled") && setup.contains("No recent sessions"));
+    assert!(setup.contains("/hooks"));
+    f.hook(CODEX, "SessionStart", json!({}));
+    let active = render(&["doctor"]);
+    assert!(active.contains("1 session on roster"));
+    let report: Value = serde_json::from_str(&render(&["doctor", "--json"])).unwrap();
+    assert_eq!(report["data"]["plugins"][0]["recent_sessions"], 1);
+    assert_eq!(report["data"]["plugins"][1]["recent_sessions"], 0);
+    assert!(!render(&["status"]).contains("recent sessions"));
+}

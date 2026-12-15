@@ -12,7 +12,8 @@ use clap::builder::styling::{AnsiColor, Style};
 use serde::Serialize;
 
 use crate::collector::Row;
-use crate::event::{Harness, Host, Phase, Session, Workspace, relative_file, workspace};
+use crate::event::{Harness, Phase, Session, Workspace, relative_file, workspace};
+use crate::ui::Palette;
 use crate::{Error, Result};
 
 #[derive(Args, Debug, Default, PartialEq)]
@@ -118,13 +119,11 @@ impl Roster {
         }
     }
 
-    pub(crate) fn render(&self, color: bool) -> String {
+    pub(crate) fn render(&self, palette: Palette) -> String {
         let mut out = String::new();
-        let style = |s: Style| if color { s } else { Style::new() };
-        let heading = style(AnsiColor::Cyan.on_default().bold());
-        let bold = style(Style::new().bold());
-        let muted = style(Style::new().dimmed());
-        let warn = style(AnsiColor::Yellow.on_default().bold());
+        let bold = palette.bold();
+        let muted = palette.muted();
+        let warn = palette.warn();
         let shared_count = if self.conflicts.is_empty() {
             bold
         } else {
@@ -144,7 +143,8 @@ impl Roster {
         };
         writeln!(
             out,
-            "{heading}Birdsong{heading:#}  /  {bold}{title}{bold:#}    sessions {bold}{}{bold:#}    shared files {shared_count}{}{shared_count:#}",
+            "{}    sessions {bold}{}{bold:#}    shared files {shared_count}{}{shared_count:#}",
+            palette.title(title),
             self.sessions.len(),
             self.conflicts.len()
         )
@@ -177,16 +177,11 @@ impl Roster {
                 previous = Some(&row.workspace);
             }
             let attention = matches!(row.phase, Phase::PermissionRequested | Phase::Failed);
-            let host = style(
-                match row.session.host {
-                    Harness::Builtin(Host::Codex) => AnsiColor::Cyan,
-                    Harness::Builtin(Host::Claude) => AnsiColor::Magenta,
-                    Harness::External(_) => AnsiColor::BrightBlue,
-                }
-                .on_default()
-                .bold(),
-            );
-            let phase = style(match row.phase {
+            let host = match row.session.host {
+                Harness::Builtin(host) => palette.host(host),
+                Harness::External(_) => palette.style(AnsiColor::BrightBlue.on_default().bold()),
+            };
+            let phase = palette.style(match row.phase {
                 Phase::Ready | Phase::Working => AnsiColor::Green.on_default(),
                 Phase::Editing => AnsiColor::Green.on_default().bold(),
                 Phase::Reading | Phase::RunningTool => AnsiColor::Cyan.on_default(),

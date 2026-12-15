@@ -29,6 +29,9 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ### Changed
 
+- Extend terminal colors to status, doctor, setup, plugin checks and errors.
+  Doctor flags the old Codex plugin and shows recent sessions separately
+  from installation state. Its JSON adds optional per-host `recent_sessions`.
 - Use per-home keyed BLAKE3 session, child and workspace handles. Existing
   handles change once. Keep `identity.key` in the private collector directory
   to preserve handles across restarts and Rust toolchain upgrades.
@@ -40,7 +43,6 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 - Declare the Codex hook file explicitly. Refresh the 0.1.0 plugin with
   `codex plugin add birdsong@birdsong-local` and review `/hooks` in a new session.
-
 - Scope Codex plugin checks to `birdsong-local`, show progress during setup
   and time out stalled host commands so other hosts can still run.
 - Keep the collector responsive during slow socket reads and writes.

@@ -89,10 +89,12 @@ review and trust the Birdsong hooks in `/hooks`. In
 Make sure `birdsong` is on the PATH inherited by each agent.
 
 `doctor` checks this terminal's PATH, collector connectivity and user plugins.
-It expects one or more enabled plugins. A missing second host is fine. To
-verify hook delivery, trigger a turn in the agent and look for its session
-in `birdsong who`. Host approval and the agent's environment can differ from
-what the terminal sees.
+It expects at least one enabled plugin. A missing second host is fine.
+It flags the old Codex manifest with `plugin_update_required`. When the
+roster is available, `doctor --json` includes `recent_sessions` per host.
+These counts cover every workspace and are sampled separately from status.
+Zero can simply mean a quiet agent. To check a specific session, review
+`/hooks`, trigger a turn, then run `birdsong who --repo .` in that checkout.
 
 Remove a user plugin with `birdsong uninstall codex`, `birdsong uninstall
 claude` or `birdsong uninstall --all`. Marketplace registrations and Claude
@@ -157,8 +159,9 @@ birdsong watch --interval 2 --count 3 --json
 - `status` reports uptime, limits, sequence, entries and lifecycle counts.
   `watch` samples a fresh roster every two seconds by default. It can miss
   events between samples.
-- Terminal rosters color host names and phases. Green highlights work,
-  yellow flags permission requests and shared files, and red marks failures.
+- Terminal colors also apply to `status`, `doctor`, setup and plugin checks.
+  Green marks successful checks, yellow highlights items to review and
+  red marks failures.
   Use `--color never` or `NO_COLOR` for plain text. Pipes are plain by default.
   Use `--color always` to preserve color through a pager. JSON stays plain.
 
