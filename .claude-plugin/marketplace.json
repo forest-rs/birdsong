@@ -1,0 +1,16 @@
+{
+  "name": "birdsong-local",
+  "owner": {
+    "name": "Birdsong contributors"
+  },
+  "plugins": [
+    {
+      "name": "birdsong",
+      "source": "./plugins/claude/birdsong",
+      "description": "Report local coding activity and query the roster of recent agent sessions with the Birdsong CLI."
+    }
+  ],
+  "metadata": {
+    "description": "Local activity reporting and roster queries for coding agents."
+  }
+}

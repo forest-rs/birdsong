@@ -1,0 +1,9 @@
+{
+  "name": "birdsong",
+  "version": "0.1.0",
+  "description": "Report local coding activity and query the roster of recent agent sessions with the Birdsong CLI.",
+  "author": {
+    "name": "Birdsong contributors"
+  },
+  "license": "MIT OR Apache-2.0"
+}

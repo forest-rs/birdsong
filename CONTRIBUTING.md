@@ -1,0 +1,47 @@
+# Contributing to Birdsong
+
+Use Rust 1.89 or newer on macOS or Linux. Keep the workspace lockfile
+committed. The application uses the released `ruthere` crate from crates.io.
+
+## Local checks
+
+```sh
+cargo fmt --all --check
+taplo fmt --check --diff
+typos
+bash .github/copyright.sh
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --document-private-items --locked
+./scripts/demo.sh
+```
+
+The integration test runs the actual hook commands and CLI against a temporary
+Unix socket. It needs no model, account or network service. Unit tests use a
+logical clock so expiry checks need no sleeps.
+
+## Changing an adapter
+
+Keep host-specific event parsing in `event.rs` and policy in `collector.rs`.
+Use synthetic hook inputs. Never check in real transcripts, prompts or local
+paths. Cover the reporting-disabled case and the collector-unavailable case.
+Test JSON changes with a real CLI invocation and keep both roster skills in sync.
+
+With the host CLIs installed you can check the packages without changing
+your normal plugin configuration.
+
+```sh
+claude plugin validate --strict plugins/claude/birdsong
+claude plugin validate --strict .claude-plugin/marketplace.json
+(
+    export CODEX_HOME="$(mktemp -d)"
+    trap 'rm -rf -- "$CODEX_HOME"' EXIT
+    codex plugin marketplace add .
+    codex plugin add birdsong@birdsong-local
+    codex plugin list --marketplace birdsong-local --json
+)
+```
+
+Update the relevant plugin version when changing an installed package so
+the host can refresh its cached copy. Record user-visible changes in the
+[crate changelog](crates/birdsong/CHANGELOG.md).

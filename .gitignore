@@ -1,0 +1,4 @@
+/target
+/.worktrees/
+/.local/
+.DS_Store

@@ -1,0 +1,169 @@
+# Birdsong
+
+See what coding agents have been doing in a local checkout. Birdsong collects
+activity from Codex and Claude Code, shows a live terminal roster and lets
+agents query the same observations as JSON.
+
+```text
+Birdsong  /  Roster    sessions 2    shared files 1
+
+forest  62cd25f4
+  • Codex   8195a4d5          working                  4s ago
+      shared  src/lib.rs  (4s ago)
+  ! Claude  2fe14512          permission requested     1s ago
+      shared  src/lib.rs  (3s ago)
+```
+
+## Try it
+
+On macOS or Linux with Rust 1.89 or newer, run the demo from this checkout.
+
+```sh
+./scripts/demo.sh
+```
+
+The demo starts a temporary collector, sends sample events through both hook
+adapters, prints the roster and a JSON conflict query, then cleans up.
+It requires no agent account or plugin installation.
+
+## Use it locally
+
+Install the CLI and start a foreground collector.
+
+```sh
+cargo install --locked --path crates/birdsong
+birdsong serve
+```
+
+In another terminal, run `birdsong watch`. Use Ctrl+C to stop either command.
+The collector starts empty and keeps observations in memory. Its default
+socket is `~/.birdsong/collector.sock`. To isolate a group of clients, set
+`BIRDSONG_HOME` to the same short, absolute directory path in all processes.
+The collector creates the directory with mode 0700.
+
+### Connect agents
+
+Run the installation commands from the root of this repository. Make sure
+`birdsong` is on the PATH inherited by each agent. **Filenames are opt-in.**
+Set `BIRDSONG_FILES=1` in the environment that starts an agent to include
+checkout-relative paths for supported edits. Shell commands are never parsed
+to infer edits.
+
+**Codex**
+
+```sh
+codex plugin marketplace add .
+codex plugin add birdsong@birdsong-local
+```
+
+Start a new Codex session. Review and trust the plugin's hooks in `/hooks`
+before expecting signals. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
+
+**Claude Code**
+
+```sh
+claude --plugin-dir ./plugins/claude/birdsong
+```
+
+For a persistent installation, use `claude plugin marketplace add .` and
+`claude plugin install birdsong@birdsong-local`. Check `/hooks` in a new
+session. See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks).
+
+Both packages include a `roster` skill. Hooks report observations automatically
+and return a neutral result even if the CLI or collector is absent. A plugin can
+report activity in any workspace where the host enables it. Disable the plugin
+in the host to stop reporting.
+
+## Query from a terminal or an agent
+
+```sh
+birdsong status --json
+birdsong who --repo . --json
+birdsong who --file src/lib.rs --json
+birdsong attention --repo .
+birdsong conflicts --repo . --json
+birdsong watch --interval 2 --count 3 --json
+```
+
+- `who` lists recent sessions. Without filters, queries cover every reporting
+  workspace on this collector. `--repo DIR` finds the nearest checkout root,
+  including a Git worktree. Outside Git, the directory is its own workspace.
+  Distinct checkouts stay separate even if they have the same name.
+- `--file PATH` filters recent edits. Relative paths start at `--repo DIR` or
+  the current directory. `conflicts` finds shared paths within one checkout.
+  Treat these as recent observations. They confer no ownership or lock.
+- `attention` shows sessions whose latest signal was a permission request or
+  reported failure. The next signal can replace it. Check the host to confirm
+  whether a decision is still pending.
+- `status` reports uptime, limits, sequence, entries and lifecycle counts.
+  `watch` samples a fresh roster every two seconds by default. It can miss
+  events between samples. Set `NO_COLOR` to disable color.
+
+### JSON contract
+
+Successful queries write one JSON object per sample to stdout. For example,
+a healthy collector with an empty roster returns
+
+```json
+{"version":1,"ok":true,"data":{"view":"who","sessions":[],"sessions_with_files_disabled":0,"conflicts":[]}}
+```
+
+Each row carries workspace name and ID, host and session handle, optional
+subagent handle, phase, `age_ms`, `expires_in_ms`, `files_enabled` and
+`recent_edits` with per-file ages. Handles are local correlation hints for
+this build. `sessions_with_files_disabled` counts sessions in workspace scope
+before filtering. Zero conflicts cannot prove exclusive access.
+
+Failures return a nonzero exit code and, with `--json`, a versioned error
+on stderr with `ok: false`, `error.code` and `error.message`. Codes include
+`unavailable`, `busy`, `capacity`, `invalid_input`, `io` and `usage`.
+Run `birdsong status --json` from the agent environment to diagnose PATH,
+socket or sandbox access. To check a hook directly, pipe one host event to
+`birdsong hook codex --json` or `birdsong hook claude --json`.
+
+## What the signals mean
+
+The collector uses the published [ruthere](https://crates.io/crates/ruthere)
+store. A session is the subject, the checkout is the context, the host is
+the origin and recent edits have separate file resources. The collector
+timestamps signals on arrival and expires them using its monotonic clock.
+
+| Signal | Effect |
+| --- | --- |
+| Session start, prompt submission | Ready, then working |
+| Tool start | Reading, editing or using a tool |
+| Tool completion | Working, with optional recent edits |
+| Permission request, reported failure | Appears in attention |
+| Turn stop, interrupt | Idle or interrupted |
+| Subagent start and stop | Separate row when the host supplies an agent ID, then removal |
+| Session end | Remove the session and its children |
+
+The latest observed signal wins. Hosts can omit events, tools can overlap and
+a quiet agent may still be working. Silence expires a row after 300 seconds.
+Recent edits expire independently after 60 seconds, capped by the session
+lease. Override these with `serve --lease-secs N --edit-secs N`. Repeated
+signals refresh a lease. No background heartbeat keeps abandoned work alive.
+
+Only workspace labels, local handles, phase, file-reporting preference and
+optional relative filenames cross the local socket. The adapter discards
+prompts, transcripts, raw session IDs, patch bodies, shell commands and tool
+output. Other processes running as your user can query and report signals.
+The local collector provides no authentication or durable history.
+
+Supported edits come from Claude file tools and Codex patch headers on
+`PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
+32 distinct paths of up to 512 bytes each. The collector holds up to 4,096
+live session and file entries combined. It rejects an over-capacity update
+before changing the visible roster.
+
+## Development
+
+- [Rust workspace](crates/birdsong) contains one CLI binary. `event` adapts host
+  JSON, `collector` owns state, `ipc` handles the local socket and `view`
+  produces terminal and machine-readable results.
+- [Codex](plugins/codex/birdsong) and [Claude Code](plugins/claude/birdsong)
+  packages carry host-specific manifests, hooks and the roster skill.
+- [Changelog](crates/birdsong/CHANGELOG.md) tracks user-facing changes.
+  [Contributing](CONTRIBUTING.md) lists the local checks.
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

@@ -1,0 +1,18 @@
+[package]
+name = "birdsong"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local presence for independent coding agents"
+
+[dependencies]
+clap.workspace = true
+ruthere.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
