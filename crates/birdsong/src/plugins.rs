@@ -4,9 +4,12 @@
 //! Delegate plugin changes to host CLIs. Only the host can approve hooks.
 
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -18,6 +21,8 @@ use crate::{Error, Result, emit};
 
 const MARKET: &str = "birdsong-local";
 const ID: &str = "birdsong@birdsong-local";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 const HOSTS: [Host; 2] = [Host::Codex, Host::Claude];
 
 #[derive(Args)]
@@ -36,6 +41,66 @@ pub(crate) enum Plugins {
     List,
 }
 
+// Drain stdout while the CLI runs. Bound both the read and the wait because
+// a host can close stdout early or leave it open in a background helper.
+fn run(cli: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    let mut child = Command::new(cli)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Error::new("host_missing", format!("{cli} not found on PATH"))
+            } else {
+                Error::new("host_error", format!("Cannot run {cli} ({e})"))
+            }
+        })?;
+    let deadline = Instant::now() + timeout;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let result = rx.recv_timeout(timeout);
+    if let Ok(bytes) = result {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(Error::new(
+                        "host_error",
+                        format!(
+                            "Host command failed ({status}). Run '{} {}' for details.",
+                            cli,
+                            args.join(" ")
+                        ),
+                    ));
+                }
+                return Ok(bytes?);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(Error::new(
+        "host_timeout",
+        format!(
+            "Timed out after {}s waiting for '{} {}'. Check 'birdsong plugins list' before retrying.",
+            timeout.as_secs(),
+            cli,
+            args.join(" ")
+        ),
+    ))
+}
+
 impl Host {
     fn executable(self) -> &'static str {
         match self {
@@ -44,32 +109,12 @@ impl Host {
         }
     }
 
-    fn run(self, args: &[&str]) -> Result<Vec<u8>> {
-        let cli = self.executable();
-        let output = Command::new(cli).args(args).output().map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                Error::new("host_missing", format!("{cli} not found on PATH"))
-            } else {
-                Error::new("host_error", format!("Cannot run {cli} ({e})"))
-            }
-        })?;
-        if !output.status.success() {
-            return Err(Error::new(
-                "host_error",
-                format!(
-                    "Host command failed ({}). Run '{} {}' for details.",
-                    output.status,
-                    cli,
-                    args.join(" ")
-                ),
-            ));
-        }
-        Ok(output.stdout)
-    }
-
     fn list(self, marketplaces: bool) -> Result<Vec<Value>> {
         let args: &[&str] = if marketplaces {
             &["plugin", "marketplace", "list", "--json"]
+        } else if self == Self::Codex {
+            // An unrestricted list can also fetch unrelated remote marketplaces.
+            &["plugin", "list", "--marketplace", MARKET, "--json"]
         } else {
             &["plugin", "list", "--json"]
         };
@@ -83,7 +128,8 @@ impl Host {
                 ),
             )
         };
-        let mut data: Value = serde_json::from_slice(&self.run(args)?).map_err(|_| invalid())?;
+        let mut data: Value = serde_json::from_slice(&run(self.executable(), args, CHECK_TIMEOUT)?)
+            .map_err(|_| invalid())?;
         if self == Self::Codex {
             let key = if marketplaces {
                 "marketplaces"
@@ -122,7 +168,7 @@ impl Host {
         }
     }
 
-    fn ensure_market(self, source: Option<&Path>) -> Result<()> {
+    fn ensure_market(self, source: Option<&Path>, progress: impl Fn(&str)) -> Result<()> {
         let current = self.list(true)?.into_iter().find(|m| m["name"] == MARKET);
         if current.is_some() && source.is_none() {
             return Ok(());
@@ -178,17 +224,29 @@ impl Host {
         let dir = root
             .to_str()
             .ok_or_else(|| Error::invalid("Expected a UTF-8 checkout path"))?;
-        self.run(&["plugin", "marketplace", "add", dir, "--json"])?;
+        progress("Registering birdsong-local");
+        run(
+            self.executable(),
+            &["plugin", "marketplace", "add", dir, "--json"],
+            CHANGE_TIMEOUT,
+        )?;
         Ok(())
     }
 
-    fn apply(self, operation: &Operation<'_>) -> Result<State> {
+    fn apply(self, operation: &Operation<'_>, show_progress: bool) -> Result<State> {
+        let progress = |step: &str| {
+            if show_progress {
+                let _ = writeln!(io::stderr(), "{}  ·  {step}…", self.label());
+            }
+        };
+        progress("Checking Birdsong");
         let state = self.state()?;
         let installing = match operation {
             Operation::Inspect => return Ok(state),
             Operation::Install(source) => {
                 if state == State::Absent || source.is_some() {
-                    self.ensure_market(*source)?;
+                    progress("Checking birdsong-local");
+                    self.ensure_market(*source, progress)?;
                 }
                 if state != State::Absent {
                     return Ok(state);
@@ -198,20 +256,30 @@ impl Host {
             Operation::Uninstall if state == State::Absent => return Ok(state),
             Operation::Uninstall => false,
         };
-        self.run(match (self, installing) {
-            (Self::Codex, true) => &["plugin", "add", ID, "--json"],
-            (Self::Codex, false) => &["plugin", "remove", ID, "--json"],
-            (Self::Claude, true) => &["plugin", "install", ID, "--scope", "user", "--json"],
-            (Self::Claude, false) => &[
-                "plugin",
-                "uninstall",
-                ID,
-                "--scope",
-                "user",
-                "--keep-data",
-                "--json",
-            ],
-        })?;
+        progress(if installing {
+            "Installing Birdsong"
+        } else {
+            "Removing Birdsong"
+        });
+        run(
+            self.executable(),
+            match (self, installing) {
+                (Self::Codex, true) => &["plugin", "add", ID, "--json"],
+                (Self::Codex, false) => &["plugin", "remove", ID, "--json"],
+                (Self::Claude, true) => &["plugin", "install", ID, "--scope", "user", "--json"],
+                (Self::Claude, false) => &[
+                    "plugin",
+                    "uninstall",
+                    ID,
+                    "--scope",
+                    "user",
+                    "--keep-data",
+                    "--json",
+                ],
+            },
+            CHANGE_TIMEOUT,
+        )?;
+        progress("Verifying plugin state");
         let after = self.state()?;
         if (after == State::Absent) == installing {
             return Err(Error::new(
@@ -248,8 +316,8 @@ struct Check {
     error_code: Option<String>,
 }
 
-fn check(host: Host, operation: &Operation<'_>) -> Check {
-    match host.apply(operation) {
+fn check(host: Host, operation: &Operation<'_>, show_progress: bool) -> Check {
+    match host.apply(operation, show_progress) {
         Ok(state) => {
             let message = match state {
                 State::Enabled => match host {
@@ -317,7 +385,7 @@ fn report(
     let checks: Vec<_> = HOSTS
         .into_iter()
         .filter(|&host| target.is_none_or(|t| host == t))
-        .map(|host| check(host, &operation))
+        .map(|host| check(host, &operation, !json))
         .collect();
     let mut lines = Vec::new();
     let mut data = json!({"plugins":checks});
@@ -373,5 +441,18 @@ fn report(
     } else {
         writeln!(io::stdout(), "{}", lines.join("\n"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_host_is_bounded_even_when_it_closes_stdout() {
+        for command in ["exec /bin/sleep 5", "exec /bin/sleep 5 >&-"] {
+            let err = run("/bin/sh", &["-c", command], Duration::from_millis(100)).unwrap_err();
+            assert_eq!(err.code, "host_timeout");
+        }
     }
 }

@@ -85,7 +85,13 @@ Remove a user plugin with `birdsong uninstall codex`, `birdsong uninstall
 claude` or `birdsong uninstall --all`. Marketplace registrations and Claude
 project installations stay in place. With `--all`, both operations skip
 missing hosts and fail if none are found or any available host fails.
-Successful changes on other hosts are kept. All commands accept `--json`.
+Successful changes on other hosts are kept.
+
+Birdsong shows progress on stderr and checks only the `birdsong-local`
+marketplace when listing Codex plugins. Each host command has a timeout of
+20 seconds for checks or 120 seconds for changes. If one times out, check
+`birdsong plugins list` before retrying. All commands accept `--json`,
+which suppresses progress and emits one result for plugin operations.
 Look under `data.plugins` on success or `error.details.plugins` for partial
 results.
 

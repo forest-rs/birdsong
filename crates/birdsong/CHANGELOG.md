@@ -24,3 +24,8 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
   Restart the collector after upgrading before using new host names.
 - Run the collector and live roster in one terminal with `birdsong serve --watch`.
   The standalone `serve` and `watch` commands remain available.
+
+### Fixed
+
+- Scope Codex plugin checks to `birdsong-local`, show progress during setup
+  and time out stalled host commands so other hosts can still run.

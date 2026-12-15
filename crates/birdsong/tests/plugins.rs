@@ -17,7 +17,12 @@ set -eu
 host=${0##*/}
 echo "$host $*" >> calls
 case "$*" in
-    "plugin list --json")
+    "plugin list --json"|"plugin list --marketplace birdsong-local --json")
+        if [ "$host" = codex ]; then
+            [ "$*" = "plugin list --marketplace birdsong-local --json" ] || exit 4
+        else
+            [ "$*" = "plugin list --json" ] || exit 5
+        fi
         enabled=true
         if [ -f disabled ]; then enabled=false; fi
         user=""
@@ -180,4 +185,51 @@ fn detects_conflicting_sources_and_unconfirmed_changes() {
     );
     let calls = fs::read_to_string(hosts.0.join("calls")).unwrap();
     assert_eq!(calls.matches("plugin add").count(), 1);
+}
+
+#[test]
+fn human_install_announces_host_checks_and_verification() {
+    let hosts = Hosts::new();
+    // Require the progress line before the host starts its first lookup.
+    hosts.host(
+        "codex",
+        &HOST.replace(
+            "set -eu",
+            r#"set -eu
+IFS= read -r first < progress
+[ "$first" = "Codex  ·  Checking Birdsong…" ]"#,
+        ),
+    );
+    hosts.host("claude", HOST);
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let output = Command::new(CLI)
+        .current_dir(&hosts.0)
+        .env("PATH", &hosts.0)
+        .env("SOURCE", &source)
+        .args(["install", "--all", "--source"])
+        .arg(&source)
+        .stderr(fs::File::create(hosts.0.join("progress")).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let progress = fs::read_to_string(hosts.0.join("progress")).unwrap();
+    for host in ["Codex", "Claude"] {
+        for step in [
+            "Checking Birdsong",
+            "Checking birdsong-local",
+            "Registering birdsong-local",
+            "Installing Birdsong",
+            "Verifying plugin state",
+        ] {
+            assert!(
+                progress.contains(&format!("{host}  ·  {step}")),
+                "{progress}"
+            );
+        }
+    }
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(summary.matches("Installed and enabled").count(), 2);
 }
