@@ -10,7 +10,7 @@ mod plugins;
 mod view;
 
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use collector::Collector;
-use event::Host;
+use event::{Harness, Host};
 use ipc::{Request, Response};
 use view::{Filter, Roster, View};
 
@@ -125,10 +125,26 @@ enum Command {
     Hook {
         #[arg(value_enum)]
         host: Host,
-        /// Include relative paths for supported completed edits.
-        #[arg(long, env = "BIRDSONG_FILES", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::SetTrue)]
-        files: bool,
+        #[command(flatten)]
+        sharing: Sharing,
     },
+    /// Read one v1 JSON event from stdin for any coding harness.
+    #[command(
+        after_help = "Send a JSON object with version (1), session_id, absolute cwd and phase.\nOptional fields are agent_id and edits (paths relative to cwd).\n\nPhases are ready, working, reading, editing, running_tool, permission_requested,\nidle, interrupted, failed and ended. See docs/report.md for the v1 contract."
+    )]
+    Report {
+        /// Stable lowercase harness name, e.g. opencode or pi.
+        host: Harness,
+        #[command(flatten)]
+        sharing: Sharing,
+    },
+}
+
+#[derive(clap::Args)]
+struct Sharing {
+    /// Include relative paths for supported completed edits.
+    #[arg(long, env = "BIRDSONG_FILES", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::SetTrue)]
+    files: bool,
 }
 
 fn emit(data: &impl Serialize) -> Result<()> {
@@ -148,6 +164,16 @@ fn collector_home(home: Option<PathBuf>) -> Result<PathBuf> {
         return Err(Error::invalid("BIRDSONG_HOME must be absolute"));
     }
     Ok(home)
+}
+
+fn publish(home: &Path, event: event::Event, json: bool) -> Result<()> {
+    let Response::Received(receipt) = ipc::call(home, Request::Report(event))? else {
+        return Err(Error::invalid("Expected receipt"));
+    };
+    if json {
+        return emit(&receipt);
+    }
+    Ok(())
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -190,15 +216,13 @@ fn run(cli: Cli) -> Result<()> {
             )?;
             return Ok(());
         }
-        Command::Hook { host, files } => {
-            let event = event::normalize(host, io::stdin().lock(), files)?;
-            let Response::Received(receipt) = ipc::call(&home()?, Request::Report(event))? else {
-                return Err(Error::invalid("Expected receipt"));
-            };
-            if cli.json {
-                return emit(&receipt);
-            }
-            return Ok(());
+        Command::Hook { host, sharing } => {
+            let event = event::normalize(host, io::stdin().lock(), sharing.files)?;
+            return publish(&home()?, event, cli.json);
+        }
+        Command::Report { host, sharing } => {
+            let event = event::report(host, io::stdin().lock(), sharing.files)?;
+            return publish(&home()?, event, cli.json);
         }
         Command::Who(filter) => (View::Who, filter, 0, Some(1)),
         Command::Attention(filter) => (View::Attention, filter, 0, Some(1)),

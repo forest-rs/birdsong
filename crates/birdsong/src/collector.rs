@@ -11,10 +11,10 @@ use ruthere::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Event, Host, MAX_FILES, Phase, Session, Signal, Workspace, valid_file};
+use crate::event::{Event, Harness, MAX_FILES, Phase, Session, Signal, Workspace, valid_file};
 use crate::{Error, Result};
 
-type Presence = Schema<Session, Workspace, String, Host, (), Signal>;
+type Presence = Schema<Session, Workspace, String, Harness, (), Signal>;
 const MAX_ENTRIES: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -167,7 +167,7 @@ impl Collector {
             let update = |resource, duration| {
                 PresenceUpdate::<Presence>::new(
                     PresenceAddress::new(session.clone(), workspace.clone(), resource),
-                    session.host,
+                    session.host.clone(),
                     Visibility::Private,
                     Timestamp::new(now),
                     Expiry::At(Timestamp::new(now.saturating_add(duration))),

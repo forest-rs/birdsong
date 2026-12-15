@@ -7,12 +7,17 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
+mod report;
+pub(crate) use report::report;
+
+const MAX_FILE_BYTES: usize = 512;
 const MAX_INPUT: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 32;
 
@@ -34,12 +39,72 @@ impl Host {
     }
 }
 
+/// Collector identity. Only built-in hosts have native hook and installation commands.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(untagged, try_from = "String")]
+pub(crate) enum Harness {
+    Builtin(Host),
+    External(String),
+}
+
+impl FromStr for Harness {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        if name.len() > 64
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || !name.bytes().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.')
+            })
+        {
+            return Err(
+                "Use 1 to 64 lowercase ASCII letters, digits, '.', '_' or '-', starting with a letter",
+            );
+        }
+        Ok(match Host::from_str(name, false) {
+            Ok(host) => Self::Builtin(host),
+            Err(_) => Self::External(name.to_owned()),
+        })
+    }
+}
+
+impl TryFrom<String> for Harness {
+    type Error = &'static str;
+    fn try_from(name: String) -> std::result::Result<Self, Self::Error> {
+        name.parse()
+    }
+}
+
+impl Harness {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Builtin(host) => host.label(),
+            Self::External(name) => name,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub(crate) struct Session {
-    pub(crate) host: Host,
+    pub(crate) host: Harness,
     pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<String>,
+}
+
+impl Session {
+    fn new(host: Harness, id: &str, agent: Option<&str>) -> Self {
+        // Keep existing hook handles stable when a built-in host also uses report.
+        let id = match &host {
+            Harness::Builtin(builtin) => handle((builtin, id)),
+            Harness::External(name) => handle((name, id)),
+        };
+        Self {
+            host,
+            id,
+            agent: agent.map(handle),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -136,7 +201,7 @@ pub(crate) fn workspace(cwd: &Path) -> Result<(Workspace, PathBuf)> {
 
 pub(crate) fn valid_file(file: &str) -> bool {
     !file.is_empty()
-        && file.len() <= 512
+        && file.len() <= MAX_FILE_BYTES
         && !file.chars().any(char::is_control)
         && Path::new(file)
             .components()
@@ -149,8 +214,15 @@ pub(crate) fn relative_file(cwd: &Path, root: &Path, path: &str) -> Option<Strin
     let mut ancestor = joined.as_path();
     let mut tail = Vec::new();
     let mut full = loop {
-        if let Ok(full) = ancestor.canonicalize() {
-            break full;
+        match ancestor.canonicalize() {
+            Ok(full) => break full,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is not a deleted file. Its target is unknown.
+                if ancestor.is_symlink() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
         }
         tail.push(ancestor.file_name()?);
         ancestor = ancestor.parent()?;
@@ -213,12 +285,17 @@ fn edit_paths(input: &Input, root: &Path) -> Vec<String> {
     files.into_iter().collect()
 }
 
-pub(crate) fn normalize(host: Host, reader: impl Read, share_files: bool) -> Result<Event> {
+fn read_input(reader: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(MAX_INPUT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_INPUT {
-        return Err(Error::invalid("Hook input exceeds 4 MiB"));
+        return Err(Error::invalid("Input exceeds 4 MiB"));
     }
+    Ok(bytes)
+}
+
+pub(crate) fn normalize(host: Host, reader: impl Read, share_files: bool) -> Result<Event> {
+    let bytes = read_input(reader)?;
     let input: Input = serde_json::from_slice(&bytes).map_err(|_| {
         Error::invalid("Expected a host hook object with session_id, cwd and hook_event_name")
     })?;
@@ -253,15 +330,8 @@ pub(crate) fn normalize(host: Host, reader: impl Read, share_files: bool) -> Res
     } else {
         Vec::new()
     };
-    let session = Session {
-        host,
-        id: handle((host, input.session_id)),
-        agent: if event == "SessionEnd" {
-            None
-        } else {
-            child.map(handle)
-        },
-    };
+    let agent = if event == "SessionEnd" { None } else { child };
+    let session = Session::new(Harness::Builtin(host), &input.session_id, agent);
     Ok(Event {
         session,
         workspace,

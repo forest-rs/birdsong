@@ -1,8 +1,8 @@
 # Birdsong
 
 See what coding agents have been doing in a local checkout. Birdsong collects
-activity from Codex and Claude Code, shows a live terminal roster and lets
-agents query the same observations as JSON.
+activity from Codex, Claude Code and [other coding harnesses](docs/report.md),
+shows a live terminal roster and lets agents query the same observations as JSON.
 
 ```text
 Birdsong  /  Roster    sessions 2    shared files 1
@@ -90,6 +90,22 @@ and return a neutral result even if the CLI or collector is absent. A plugin can
 report activity in any workspace where the host enables it. Disable the plugin
 in the host to stop reporting.
 
+### Connect another harness
+
+Any tool that can run a command can publish presence without a Birdsong
+patch. Pipe one JSON object per observation to `birdsong report <host>`.
+For example, replace `/work/my-project` with an existing checkout.
+
+```sh
+birdsong report opencode --json <<'EOF'
+{"version":1,"session_id":"run-42","cwd":"/work/my-project","phase":"working"}
+EOF
+```
+
+The [v1 reporting guide](docs/report.md) includes a runnable adapter,
+supported phases, file sharing and subagent lifecycles. The existing
+Codex and Claude Code hooks continue to work unchanged.
+
 ## Query from a terminal or an agent
 
 ```sh
@@ -160,14 +176,14 @@ Recent edits expire independently after 60 seconds, capped by the session
 lease. Override these with `serve --lease-secs N --edit-secs N`. Repeated
 signals refresh a lease. No background heartbeat keeps abandoned work alive.
 
-Only workspace labels, local handles, phase, file-reporting preference and
+Only harness names, workspace labels, local handles, phase, file-sharing settings and
 optional relative filenames cross the local socket. The adapter discards
 prompts, transcripts, raw session IDs, patch bodies, shell commands and tool
 output. Other processes running as your user can query and report signals.
 The local collector provides no authentication or durable history.
 
-Supported edits come from Claude file tools and Codex patch headers on
-`PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
+Edits come from `report` or from Claude file tools and Codex patch headers
+on `PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
 32 distinct paths of up to 512 bytes each. The collector holds up to 4,096
 live session and file entries combined. It rejects an over-capacity update
 before changing the visible roster.

@@ -22,6 +22,10 @@ logical clock so expiry checks need no sleeps.
 
 ## Changing an adapter
 
+For a new harness, start with the [v1 reporting guide](docs/report.md).
+An external adapter can live in its own repository and invoke
+`birdsong report <host>` without any changes here.
+
 Keep host-specific event parsing in `event.rs` and policy in `collector.rs`.
 Use synthetic hook inputs. Never check in real transcripts, prompts or local
 paths. Cover the reporting-disabled case and the collector-unavailable case.

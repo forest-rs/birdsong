@@ -19,3 +19,6 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 - Install, inspect and remove user plugins through the native Codex and
   Claude Code marketplaces. Check PATH, collector and plugin state with
   `birdsong doctor`.
+- Publish presence from independent adapters with `birdsong report <host>`
+  and v1 JSON. Consumers should accept additional strings in `session.host`.
+  Restart the collector after upgrading before using new host names.

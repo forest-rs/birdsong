@@ -5,8 +5,10 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -29,7 +31,12 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("bs-{}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "bs-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join(".git")).unwrap();
         Self { root, server: None }
@@ -72,6 +79,32 @@ impl Fixture {
         assert_eq!(value["version"], 1, "unexpected schema");
         assert_eq!(value["ok"], true, "query failed");
         value["data"].take()
+    }
+    fn report(&self, args: &[&str], event: &Value, success: bool) -> Value {
+        let mut child = self
+            .command()
+            .env_remove("BIRDSONG_FILES")
+            .arg("report")
+            .args(args)
+            .arg("--json")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), event).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.success(), success, "{out:?}");
+        let (bytes, extra) = if success {
+            (out.stdout, out.stderr)
+        } else {
+            (out.stderr, out.stdout)
+        };
+        assert!(extra.is_empty(), "unexpected output");
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["version"], 1, "unexpected schema");
+        assert_eq!(response["ok"], success, "unexpected status");
+        response
     }
     fn hook(&self, manifest: &str, kind: &str, mut input: Value) {
         let plugin: Value = serde_json::from_str(manifest).unwrap();
@@ -192,4 +225,88 @@ fn marketplace_entries_point_to_the_bundled_plugins() {
             assert!(command.starts_with(&format!("birdsong hook {host} ")));
         }
     }
+}
+
+#[test]
+fn independent_harnesses_share_views_and_retract_only_their_own_sessions() {
+    let mut f = Fixture::new();
+    let src = f.root.join("src");
+    fs::create_dir(&src).unwrap();
+    f.start();
+    let mut event = json!({"version":1,"session_id":"same-id","cwd":src,"phase":"editing","edits":["lib.rs","./lib.rs"]});
+    let hidden = f.report(&["opencode"], &event, true);
+    assert_eq!(hidden["data"]["edits"], 0);
+    assert_eq!(f.query(&["who"])["sessions"][0]["files_enabled"], false);
+    let shown = f.report(&["opencode", "--files"], &event, true);
+    assert_eq!(shown["data"]["session"], hidden["data"]["session"]);
+    assert_eq!(shown["data"]["edits"], 1);
+    assert_eq!(shown["data"]["session"]["host"], "opencode");
+    f.hook(
+        CLAUDE,
+        "PostToolUse",
+        json!({"tool_name":"Write","tool_input":{"file_path":"src/lib.rs"}}),
+    );
+    let conflicts = f.query(&["conflicts", "--repo", ".", "--file", "src/lib.rs"]);
+    assert_eq!(conflicts["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(conflicts["conflicts"][0]["file"], "src/lib.rs");
+    f.report(&["opencode"], &event, true);
+    assert_eq!(f.query(&["conflicts"])["conflicts"], json!([]));
+
+    event["edits"] = json!([]);
+    event["phase"] = json!("permission_requested");
+    let pi = f.report(&["pi"], &event, true);
+    assert_ne!(pi["data"]["session"]["id"], shown["data"]["session"]["id"]);
+    assert_eq!(
+        f.query(&["attention"])["sessions"][0]["session"]["host"],
+        "pi"
+    );
+    event["agent_id"] = json!("private-child");
+    event["phase"] = json!("reading");
+    let child = f.report(&["pi"], &event, true);
+    assert_ne!(child["data"]["session"]["agent"], "private-child");
+    assert_eq!(
+        f.query(&["watch", "--count", "1"])["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    event["phase"] = json!("ended");
+    assert_eq!(f.report(&["pi"], &event, true)["data"]["removed"], 1);
+    event["phase"] = json!("idle");
+    f.report(&["pi"], &event, true);
+    event.as_object_mut().unwrap().remove("agent_id");
+    event["phase"] = json!("ended");
+    assert_eq!(f.report(&["pi"], &event, true)["data"]["removed"], 2);
+    let remaining = f.query(&["who"]);
+    assert_eq!(remaining["sessions"].as_array().unwrap().len(), 2);
+    assert!(
+        remaining["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["session"]["host"] != "pi")
+    );
+}
+
+#[test]
+fn reports_reject_outside_paths_and_unknown_versions_before_publication() {
+    let mut f = Fixture::new();
+    f.start();
+    symlink(f.root.parent().unwrap(), f.root.join("outside")).unwrap();
+    symlink(f.root.join("unknown"), f.root.join("dangling")).unwrap();
+    let mut event = json!({"version":1,"session_id":"private-id","cwd":f.root,"phase":"editing"});
+    for bad in ["outside/private.rs", "dangling", "../file"] {
+        event["edits"] = json!(["valid.rs", bad]);
+        let error = f.report(&["antigravity", "--files"], &event, false);
+        assert_eq!(error["error"]["code"], "invalid_input");
+        assert!(!error.to_string().contains("private"));
+    }
+    event["edits"] = json!([]);
+    event["version"] = json!(2);
+    assert_eq!(
+        f.report(&["antigravity"], &event, false)["error"]["code"],
+        "invalid_input"
+    );
+    assert_eq!(f.query(&["status"])["sequence"], 0);
 }

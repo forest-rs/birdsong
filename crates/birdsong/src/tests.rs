@@ -4,7 +4,7 @@
 //! Deterministic actor and lease scenarios using a logical clock.
 
 use super::*;
-use event::{Event, Host, Phase};
+use event::{Event, Harness, Host, Phase};
 use serde_json::json;
 
 fn signal(host: Host, name: &str, files: bool) -> Event {
@@ -67,7 +67,10 @@ fn leaving_only_retracts_the_correct_host_and_children() {
     assert_eq!(store.apply(end, 20).unwrap().removed, 3);
     let rows = store.rows(None, 20);
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row.session.host == Host::Claude));
+    assert!(
+        rows.iter()
+            .all(|row| row.session.host == Harness::Builtin(Host::Claude))
+    );
 }
 
 #[test]
@@ -171,5 +174,129 @@ fn workspace_scoping_keeps_similarly_named_checkouts_separate() {
     store.apply(second, 1).unwrap();
     let rows = store.rows(Some(scope), 2);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].session.host, Host::Claude);
+    assert_eq!(rows[0].session.host, Harness::Builtin(Host::Claude));
+}
+
+fn report_input() -> serde_json::Value {
+    json!({
+        "version":1, "session_id":"private-session", "cwd":env!("CARGO_MANIFEST_DIR"),
+        "phase":"working", "edits":["src/main.rs","src/main.rs"]
+    })
+}
+
+fn report(input: &serde_json::Value, files: bool) -> Result<Event> {
+    event::report(
+        "opencode".parse().unwrap(),
+        input.to_string().as_bytes(),
+        files,
+    )
+}
+
+#[test]
+fn harness_names_round_trip_and_are_validated_on_both_sides() {
+    for name in [
+        "opencode",
+        "pi",
+        "vendor.tool-2_test",
+        "codex",
+        "claude",
+        &"x".repeat(64),
+    ] {
+        let harness = name.parse::<Harness>().unwrap();
+        let encoded = serde_json::to_value(&harness).unwrap();
+        assert_eq!(encoded, name);
+        assert_eq!(serde_json::from_value::<Harness>(encoded).unwrap(), harness);
+    }
+    for name in [
+        "",
+        "-host",
+        "0",
+        "x y",
+        "PI",
+        "/agent",
+        "a\n",
+        &"x".repeat(65),
+    ] {
+        assert!(name.parse::<Harness>().is_err());
+        assert!(serde_json::from_value::<Harness>(json!(name)).is_err());
+    }
+}
+
+#[test]
+fn hook_and_report_share_builtin_actor_and_privacy_rules() {
+    let input = report_input();
+    let event = event::report(
+        "claude".parse().unwrap(),
+        input.to_string().as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        event.session,
+        signal(Host::Claude, "UserPromptSubmit", false).session
+    );
+    assert!(!event.files_enabled);
+    assert!(event.edits.is_empty());
+    let mut input = input;
+    input["agent_id"] = json!("private-agent");
+    let child = report(&input, true).unwrap();
+    assert_ne!(child.session.id, event.session.id);
+    assert!(child.session.agent.is_some());
+    assert_eq!(child.edits.len(), 1);
+    let stored = serde_json::to_string(&child).unwrap();
+    assert!(!stored.contains("private-"));
+    assert!(!stored.contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+#[test]
+fn invalid_reports_reject_the_entire_event_without_echoing_payloads() {
+    for (field, value) in [
+        ("version", json!(2)),
+        ("version", json!("1")),
+        ("session_id", json!(" ")),
+        ("agent_id", json!("")),
+        ("cwd", json!("private-folder")),
+        ("phase", json!("unknown")),
+        ("phase", json!({"working":null})),
+        ("phase", json!("ended")),
+        ("edits", json!(["a", "../private"])),
+        ("edits", json!(["/private"])),
+        ("edits", json!(["private\nfile"])),
+        ("edits", json!(["x".repeat(513)])),
+        ("edits", json!(vec!["x"; 33])),
+        ("files_enabled", json!(true)),
+        ("host", json!("fake")),
+        ("prompt", json!("private-prompt")),
+    ] {
+        let mut input = report_input();
+        input[field] = value;
+        let err = report(&input, true).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(!err.message.contains("private"));
+    }
+    for raw in [
+        r#"[1,"s",null,"/","ready",[]]"#,
+        "{}",
+        "not-json",
+        &" ".repeat(4 * 1024 * 1024 + 1),
+    ] {
+        assert!(event::report("pi".parse().unwrap(), raw.as_bytes(), true).is_err());
+    }
+}
+
+#[test]
+fn external_reports_use_collector_time_and_lease_expiry() {
+    let mut store = Collector::new(100, 30);
+    let input = report_input();
+    let first = store.apply(report(&input, true).unwrap(), 0).unwrap();
+    let mut next = input;
+    next["edits"] = json!([]);
+    let second = store.apply(report(&next, true).unwrap(), 15).unwrap();
+    assert_eq!(first.sequence, second.sequence);
+    store.maintenance(30);
+    assert!(store.rows(None, 30)[0].recent_edits.is_empty());
+    store.maintenance(100);
+    assert_eq!(store.status(100).sessions, 1);
+    store.maintenance(115);
+    assert_eq!(store.status(115).sessions, 0);
 }
