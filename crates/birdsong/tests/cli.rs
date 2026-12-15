@@ -209,7 +209,15 @@ fn marketplace_entries_point_to_the_bundled_plugins() {
         let package = read(root.join(manifest));
         assert_eq!(package["name"], entry["name"]);
         assert!(root.join("skills/roster/SKILL.md").is_file());
-        let hooks = read(root.join("hooks/hooks.json"));
+        // Codex can enable the skill while discovering zero lifecycle hooks.
+        let hook_path = if host == "codex" {
+            let declared = &package["extensions"]["com.openai"]["hooks"];
+            assert_eq!(declared, "./hooks/hooks.json");
+            declared.as_str().unwrap()
+        } else {
+            "hooks/hooks.json"
+        };
+        let hooks = read(root.join(hook_path));
         let events = hooks["hooks"].as_object().unwrap();
         for required in [
             "SessionStart",

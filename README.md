@@ -78,6 +78,11 @@ reuses a registered marketplace. To select a checkout from elsewhere, pass
 error so you can review it in the host. Repeating installation preserves
 disabled plugins. Use the host's plugin manager for updates.
 
+If you installed the **Codex plugin 0.1.0**, refresh it with
+`codex plugin add birdsong@birdsong-local` after updating this checkout.
+Version 0.1.1 explicitly registers the hook file. Earlier installs could
+show the roster skill without reporting activity.
+
 Start a new session. In [Codex](https://learn.chatgpt.com/docs/hooks),
 review and trust the Birdsong hooks in `/hooks`. In
 [Claude Code](https://code.claude.com/docs/en/hooks), check `/hooks`.

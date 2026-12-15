@@ -38,6 +38,9 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ### Fixed
 
+- Declare the Codex hook file explicitly. Refresh the 0.1.0 plugin with
+  `codex plugin add birdsong@birdsong-local` and review `/hooks` in a new session.
+
 - Scope Codex plugin checks to `birdsong-local`, show progress during setup
   and time out stalled host commands so other hosts can still run.
 - Keep the collector responsive during slow socket reads and writes.
