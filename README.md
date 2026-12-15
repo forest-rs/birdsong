@@ -151,7 +151,11 @@ birdsong watch --interval 2 --count 3 --json
   whether a decision is still pending.
 - `status` reports uptime, limits, sequence, entries and lifecycle counts.
   `watch` samples a fresh roster every two seconds by default. It can miss
-  events between samples. Set `NO_COLOR` to disable color.
+  events between samples.
+- Terminal rosters color host names and phases. Green highlights work,
+  yellow flags permission requests and shared files, and red marks failures.
+  Use `--color never` or `NO_COLOR` for plain text. Pipes are plain by default.
+  Use `--color always` to preserve color through a pager. JSON stays plain.
 
 ### JSON contract
 

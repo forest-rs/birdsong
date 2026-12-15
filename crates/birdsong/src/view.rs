@@ -8,10 +8,11 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use clap::Args;
+use clap::builder::styling::{AnsiColor, Style};
 use serde::Serialize;
 
 use crate::collector::Row;
-use crate::event::{Phase, Session, Workspace, relative_file, workspace};
+use crate::event::{Harness, Host, Phase, Session, Workspace, relative_file, workspace};
 use crate::{Error, Result};
 
 #[derive(Args, Debug, Default, PartialEq)]
@@ -119,11 +120,23 @@ impl Roster {
 
     pub(crate) fn render(&self, color: bool) -> String {
         let mut out = String::new();
-        let (bold, accent, warn, end) = if color {
-            ("\x1b[1m", "\x1b[36m", "\x1b[33m", "\x1b[0m")
+        let style = |s: Style| if color { s } else { Style::new() };
+        let heading = style(AnsiColor::Cyan.on_default().bold());
+        let bold = style(Style::new().bold());
+        let muted = style(Style::new().dimmed());
+        let warn = style(AnsiColor::Yellow.on_default().bold());
+        let shared_count = if self.conflicts.is_empty() {
+            bold
         } else {
-            ("", "", "", "")
+            warn
         };
+        let host_width = self
+            .sessions
+            .iter()
+            .map(|row| row.session.host.label().len())
+            .max()
+            .unwrap_or(0)
+            .max(7);
         let title = match self.view {
             View::Who => "Roster",
             View::Attention => "Attention",
@@ -131,7 +144,7 @@ impl Roster {
         };
         writeln!(
             out,
-            "{bold}Birdsong  /  {title}{end}    sessions {}    shared files {}",
+            "{heading}Birdsong{heading:#}  /  {bold}{title}{bold:#}    sessions {bold}{}{bold:#}    shared files {shared_count}{}{shared_count:#}",
             self.sessions.len(),
             self.conflicts.len()
         )
@@ -156,7 +169,7 @@ impl Roster {
             if previous != Some(&row.workspace) {
                 writeln!(
                     out,
-                    "\n{bold}{}{end}  {}",
+                    "\n{bold}{}{bold:#}  {muted}{}{muted:#}",
                     row.workspace.name,
                     &row.workspace.id[..8]
                 )
@@ -164,7 +177,24 @@ impl Roster {
                 previous = Some(&row.workspace);
             }
             let attention = matches!(row.phase, Phase::PermissionRequested | Phase::Failed);
-            let tone = if attention { warn } else { accent };
+            let host = style(
+                match row.session.host {
+                    Harness::Builtin(Host::Codex) => AnsiColor::Cyan,
+                    Harness::Builtin(Host::Claude) => AnsiColor::Magenta,
+                    Harness::External(_) => AnsiColor::BrightBlue,
+                }
+                .on_default()
+                .bold(),
+            );
+            let phase = style(match row.phase {
+                Phase::Ready | Phase::Working => AnsiColor::Green.on_default(),
+                Phase::Editing => AnsiColor::Green.on_default().bold(),
+                Phase::Reading | Phase::RunningTool => AnsiColor::Cyan.on_default(),
+                Phase::PermissionRequested => AnsiColor::Yellow.on_default().bold(),
+                Phase::Failed => AnsiColor::Red.on_default().bold(),
+                Phase::Interrupted => AnsiColor::Yellow.on_default(),
+                Phase::Idle | Phase::Ended => Style::new().dimmed(),
+            });
             let actor = if let Some(agent) = &row.session.agent {
                 format!("{}/{}", &row.session.id[..8], &agent[..8])
             } else {
@@ -172,7 +202,7 @@ impl Roster {
             };
             writeln!(
                 out,
-                "  {tone}{}{end} {:<7} {:<17} {:<21} {:>4}s ago",
+                "  {phase}{}{phase:#} {host}{:<host_width$}{host:#} {muted}{:<17}{muted:#} {phase}{:<21}{phase:#} {muted}{:>4}s ago{muted:#}",
                 if attention { "!" } else { "•" },
                 row.session.host.label(),
                 actor,
@@ -188,14 +218,14 @@ impl Roster {
                     })
                     .is_ok();
                 if shared || self.view != View::Conflicts {
-                    let mark = if shared {
-                        format!("{warn}shared{end}")
+                    let (tone, mark) = if shared {
+                        (warn, "shared")
                     } else {
-                        "edited".into()
+                        (muted, "edited")
                     };
                     writeln!(
                         out,
-                        "      {mark}  {}  ({}s ago)",
+                        "      {tone}{mark}{tone:#}  {}  {muted}({}s ago){muted:#}",
                         edit.file,
                         edit.age_ms / 1000
                     )

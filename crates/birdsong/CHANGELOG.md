@@ -24,6 +24,8 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
   Restart the collector after upgrading before using new host names.
 - Run the collector and live roster in one terminal with `birdsong serve --watch`.
   The standalone `serve` and `watch` commands remain available.
+- Color roster hosts, phases and shared files. Control terminal colors
+  with `--color auto|always|never` or `NO_COLOR`.
 
 ### Changed
 

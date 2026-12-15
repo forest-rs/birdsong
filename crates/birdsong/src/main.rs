@@ -70,11 +70,21 @@ struct Cli {
     /// Emit versioned JSON. Watch writes one object per sample.
     #[arg(long, global = true)]
     json: bool,
+    /// Roster colors. Auto respects `NO_COLOR` and disables color in pipes.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: Color,
     /// Private collector directory. Defaults to ~/.birdsong.
     #[arg(long, global = true, env = "BIRDSONG_HOME", value_name = "DIR")]
     home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Subcommand)]
@@ -217,6 +227,7 @@ fn run(cli: Cli) -> Result<()> {
                         display.interval.unwrap_or(DEFAULT_INTERVAL),
                         display.count,
                         cli.json,
+                        cli.color,
                         |scope| local.rows(scope),
                     )
                 })
@@ -288,6 +299,7 @@ fn run(cli: Cli) -> Result<()> {
         interval,
         count,
         cli.json,
+        cli.color,
         |scope| {
             let Response::Roster(rows) = ipc::call(&home, Request::Roster(scope))? else {
                 return Err(Error::invalid("Expected a roster"));
@@ -303,10 +315,15 @@ fn show(
     interval: u64,
     count: Option<u64>,
     json: bool,
+    color: Color,
     rows: impl Fn(Option<Workspace>) -> Result<Vec<Row>>,
 ) -> Result<()> {
     let tty = io::stdout().is_terminal();
-    let color = tty && std::env::var_os("NO_COLOR").is_none();
+    let color = match color {
+        Color::Auto => tty && std::env::var_os("NO_COLOR").is_none(),
+        Color::Always => true,
+        Color::Never => false,
+    };
     for n in 1.. {
         let roster = Roster::select(
             rows(selection.workspace.clone())?,

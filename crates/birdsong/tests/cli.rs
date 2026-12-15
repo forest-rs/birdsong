@@ -508,3 +508,70 @@ fn invalid_identity_key_is_never_replaced_silently() {
         assert_eq!(fs::metadata(&key).unwrap().len(), len as u64);
     }
 }
+
+#[test]
+fn roster_colors_are_optional_and_never_enter_json() {
+    let mut f = Fixture::new();
+    f.start();
+    for (host, phase) in [
+        ("codex", "permission_requested"),
+        ("claude", "failed"),
+        ("example-long-host-name", "editing"),
+    ] {
+        f.report(
+            &[host, "--files"],
+            &json!({
+                "version":1,"session_id":"color","cwd":f.root,"phase":phase,"edits":["src/main.rs"]
+            }),
+            true,
+        );
+    }
+    let render = |args: &[&str]| {
+        let output = f
+            .command()
+            .args(["watch", "--count", "1"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let plain = render(&[]);
+    assert!(!plain.contains('\x1b'));
+    let mut columns = plain
+        .lines()
+        .filter(|line| line.starts_with("  !") || line.starts_with("  •"))
+        .map(|line| {
+            line.split_whitespace()
+                .nth(2)
+                .map(|actor| line.split_once(actor).unwrap().0.chars().count())
+                .unwrap()
+        });
+    let first = columns.next().unwrap();
+    assert!(columns.all(|width| width == first));
+    assert!(!render(&["--color", "never"]).contains('\x1b'));
+    let colored = render(&["--color", "always"]);
+    assert!(colored.contains("\x1b["));
+    for text in [
+        "permission requested",
+        "failed",
+        "editing",
+        "shared",
+        "Claude",
+        "Codex",
+    ] {
+        assert!(
+            colored.contains(&format!("m{text}")),
+            "missing color on {text}"
+        );
+    }
+    let json = render(&["--color", "always", "--json"]);
+    assert!(!json.contains('\x1b'));
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
