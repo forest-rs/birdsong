@@ -634,3 +634,52 @@ echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"versio
     assert_eq!(report["data"]["plugins"][1]["recent_sessions"], 0);
     assert!(!render(&["status"]).contains("recent sessions"));
 }
+
+#[test]
+fn host_packages_agree_on_skills_and_shared_hook_behavior() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let read = |host: &str, file: &str| {
+        fs::read_to_string(root.join(host).join("birdsong").join(file)).unwrap()
+    };
+    let skill = "skills/roster/SKILL.md";
+    assert_eq!(read("codex", skill), read("claude", skill));
+    let hooks = |host: &str, extras: &[&str]| {
+        let normalized = read(host, "hooks/hooks.json")
+            .replace(&format!("birdsong hook {host} "), "birdsong hook HOST ");
+        let mut data: Value = serde_json::from_str(&normalized).unwrap();
+        let events = data["hooks"].as_object_mut().unwrap();
+        for name in extras {
+            assert!(events.remove(*name).is_some(), "missing {name} in {host}");
+        }
+        data
+    };
+    assert_eq!(
+        hooks("codex", &["Interrupt"]),
+        hooks(
+            "claude",
+            &["PermissionDenied", "PostToolUseFailure", "StopFailure"]
+        )
+    );
+
+    // Hosts cache updates independently. A hook-only fix can bump one patch.
+    for (host, path) in [
+        ("codex", "plugin.json"),
+        ("claude", ".claude-plugin/plugin.json"),
+    ] {
+        let manifest: Value = serde_json::from_str(&read(host, path)).unwrap();
+        let (line, patch) = manifest["version"]
+            .as_str()
+            .unwrap()
+            .rsplit_once('.')
+            .unwrap();
+        assert_eq!(
+            line,
+            concat!(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR")
+            )
+        );
+        assert!(patch.parse::<u64>().is_ok());
+    }
+}

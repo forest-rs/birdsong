@@ -47,5 +47,6 @@ claude plugin validate --strict .claude-plugin/marketplace.json
 ```
 
 Update the relevant plugin version when changing an installed package so
-the host can refresh its cached copy. Record user-visible changes in the
+the host can refresh its cached copy. Keep its major and minor version aligned
+with the CLI. Each plugin can advance its patch independently. Record user-visible changes in the
 [crate changelog](crates/birdsong/CHANGELOG.md).
