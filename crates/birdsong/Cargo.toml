@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Local presence for independent coding agents"
 
 [dependencies]
+blake3.workspace = true
 clap.workspace = true
 ruthere.workspace = true
 serde.workspace = true

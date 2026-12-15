@@ -27,6 +27,9 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ### Changed
 
+- Use per-home keyed BLAKE3 session, child and workspace handles. Existing
+  handles change once. Keep `identity.key` in the private collector directory
+  to preserve handles across restarts and Rust toolchain upgrades.
 - Version local socket requests and replies separately from report JSON.
   Restart the collector after upgrading. Old and new peers now report
   `protocol_mismatch` instead of applying incompatible messages.

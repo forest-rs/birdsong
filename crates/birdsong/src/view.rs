@@ -31,12 +31,12 @@ pub(crate) struct Selection {
 }
 
 impl Filter {
-    pub(crate) fn resolve(self) -> Result<Selection> {
+    pub(crate) fn resolve(self, identity: &crate::identity::Identity) -> Result<Selection> {
         if self.repo.is_none() && self.file.is_none() {
             return Ok(Selection::default());
         }
         let dir = self.repo.unwrap_or_else(|| PathBuf::from("."));
-        let (project, root) = workspace(&dir)?;
+        let (project, root) = workspace(identity, &dir)?;
         let file = self
             .file
             .map(|p| {

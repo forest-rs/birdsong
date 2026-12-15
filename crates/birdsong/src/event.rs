@@ -4,14 +4,15 @@
 //! Normalize host events before they cross the process boundary.
 
 use std::collections::BTreeSet;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::identity::Identity;
 use crate::{Error, Result};
 
 mod report;
@@ -93,16 +94,19 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    fn new(host: Harness, id: &str, agent: Option<&str>) -> Self {
-        // Keep existing hook handles stable when a built-in host also uses report.
-        let id = match &host {
-            Harness::Builtin(builtin) => handle((builtin, id)),
-            Harness::External(name) => handle((name, id)),
+    fn new(identity: &Identity, host: Harness, id: &str, agent: Option<&str>) -> Self {
+        let name = match &host {
+            Harness::Builtin(Host::Codex) => "codex",
+            Harness::Builtin(Host::Claude) => "claude",
+            Harness::External(name) => name,
         };
+        let actor = [name.as_bytes(), id.as_bytes()];
+        let agent =
+            agent.map(|child| identity.handle(b"agent", &[actor[0], actor[1], child.as_bytes()]));
         Self {
+            id: identity.handle(b"session", &actor),
             host,
-            id,
-            agent: agent.map(handle),
+            agent,
         }
     }
 }
@@ -166,14 +170,7 @@ pub(crate) struct Event {
     pub(crate) edits: Vec<String>,
 }
 
-// Local correlation handles only. No host session IDs or absolute paths on the socket.
-fn handle(value: impl Hash) -> String {
-    let mut h = DefaultHasher::new();
-    value.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
-
-pub(crate) fn workspace(cwd: &Path) -> Result<(Workspace, PathBuf)> {
+pub(crate) fn workspace(identity: &Identity, cwd: &Path) -> Result<(Workspace, PathBuf)> {
     let cwd = cwd
         .canonicalize()
         .map_err(|_| Error::invalid("Cannot resolve workspace directory"))?;
@@ -193,7 +190,7 @@ pub(crate) fn workspace(cwd: &Path) -> Result<(Workspace, PathBuf)> {
             } else {
                 name
             },
-            id: handle(root),
+            id: identity.handle(b"workspace", &[root.as_os_str().as_bytes()]),
         },
         root.to_owned(),
     ))
@@ -294,7 +291,12 @@ fn read_input(reader: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn normalize(host: Host, reader: impl Read, share_files: bool) -> Result<Event> {
+pub(crate) fn normalize(
+    identity: &Identity,
+    host: Host,
+    reader: impl Read,
+    share_files: bool,
+) -> Result<Event> {
     let bytes = read_input(reader)?;
     let input: Input = serde_json::from_slice(&bytes).map_err(|_| {
         Error::invalid("Expected a host hook object with session_id, cwd and hook_event_name")
@@ -324,14 +326,14 @@ pub(crate) fn normalize(host: Host, reader: impl Read, share_files: bool) -> Res
     if matches!(event, "SubagentStart" | "SubagentStop") && child.is_none() {
         return Err(Error::invalid("Subagent event requires agent_id"));
     }
-    let (workspace, root) = workspace(&input.cwd)?;
+    let (workspace, root) = workspace(identity, &input.cwd)?;
     let edits = if share_files && event == "PostToolUse" {
         edit_paths(&input, &root)
     } else {
         Vec::new()
     };
     let agent = if event == "SessionEnd" { None } else { child };
-    let session = Session::new(Harness::Builtin(host), &input.session_id, agent);
+    let session = Session::new(identity, Harness::Builtin(host), &input.session_id, agent);
     Ok(Event {
         session,
         workspace,

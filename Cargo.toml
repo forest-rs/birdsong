@@ -9,6 +9,7 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/forest-rs/birdsong"
 
 [workspace.dependencies]
+blake3 = "1.8"
 clap = { features = ["derive", "env"], version = "4.5" }
 ruthere = "0.1.0"
 serde = { features = ["derive"], version = "1" }

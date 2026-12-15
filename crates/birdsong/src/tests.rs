@@ -5,6 +5,7 @@
 
 use super::*;
 use event::{Event, Harness, Host, Phase};
+use identity::Identity;
 use serde_json::json;
 
 fn signal(host: Host, name: &str, files: bool) -> Event {
@@ -14,7 +15,7 @@ fn signal(host: Host, name: &str, files: bool) -> Event {
         "tool_name":"Write","tool_input":{"file_path":"demo.rs","content":"private-body"},
         "tool_response":"private-response", "transcript_path":"/private/transcript"
     });
-    event::normalize(host, raw.to_string().as_bytes(), files).unwrap()
+    event::normalize(&Identity::TEST, host, raw.to_string().as_bytes(), files).unwrap()
 }
 
 #[test]
@@ -98,7 +99,13 @@ fn patch_uses_only_paths_inside_checkout_and_never_shell_text() {
     let cwd = std::env::current_dir().unwrap();
     let mut raw = json!({"session_id":"one","cwd":cwd,"hook_event_name":"PostToolUse",
         "tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/lib.rs\n+abc\n*** Add File: /outside.txt\n*** Move to: src/main.rs\n*** End Patch"}});
-    let event = event::normalize(Host::Codex, raw.to_string().as_bytes(), true).unwrap();
+    let event = event::normalize(
+        &Identity::TEST,
+        Host::Codex,
+        raw.to_string().as_bytes(),
+        true,
+    )
+    .unwrap();
     assert_eq!(event.edits.len(), 2);
     assert!(
         event
@@ -108,10 +115,15 @@ fn patch_uses_only_paths_inside_checkout_and_never_shell_text() {
     );
     raw["tool_name"] = json!("Bash");
     assert!(
-        event::normalize(Host::Codex, raw.to_string().as_bytes(), true)
-            .unwrap()
-            .edits
-            .is_empty()
+        event::normalize(
+            &Identity::TEST,
+            Host::Codex,
+            raw.to_string().as_bytes(),
+            true
+        )
+        .unwrap()
+        .edits
+        .is_empty()
     );
 }
 
@@ -119,7 +131,7 @@ fn patch_uses_only_paths_inside_checkout_and_never_shell_text() {
 fn invalid_payloads_fail_without_repeating_raw_text() {
     let unknown = br#"{"hook_event_name":"private-data","session_id":"s","cwd":"/"}"#;
     for bytes in [unknown.as_slice(), b"private-data"] {
-        let err = event::normalize(Host::Claude, bytes, false).unwrap_err();
+        let err = event::normalize(&Identity::TEST, Host::Claude, bytes, false).unwrap_err();
         assert_eq!(err.code, "invalid_input");
         assert!(!err.message.contains("private-data"));
     }
@@ -186,6 +198,7 @@ fn report_input() -> serde_json::Value {
 
 fn report(input: &serde_json::Value, files: bool) -> Result<Event> {
     event::report(
+        &Identity::TEST,
         "opencode".parse().unwrap(),
         input.to_string().as_bytes(),
         files,
@@ -226,6 +239,7 @@ fn harness_names_round_trip_and_are_validated_on_both_sides() {
 fn hook_and_report_share_builtin_actor_and_privacy_rules() {
     let input = report_input();
     let event = event::report(
+        &Identity::TEST,
         "claude".parse().unwrap(),
         input.to_string().as_bytes(),
         false,
@@ -280,7 +294,9 @@ fn invalid_reports_reject_the_entire_event_without_echoing_payloads() {
         "not-json",
         &" ".repeat(4 * 1024 * 1024 + 1),
     ] {
-        assert!(event::report("pi".parse().unwrap(), raw.as_bytes(), true).is_err());
+        assert!(
+            event::report(&Identity::TEST, "pi".parse().unwrap(), raw.as_bytes(), true).is_err()
+        );
     }
 }
 

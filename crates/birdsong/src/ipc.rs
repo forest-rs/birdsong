@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::collector::{Collector, Receipt, Row, Status};
 use crate::event::{Event, Workspace};
+use crate::identity::Identity;
 use crate::{Error, Result};
 
 mod protocol;
@@ -102,6 +103,20 @@ fn receive(stream: &mut UnixStream, max: u64, deadline: Instant) -> Result<Vec<u
         }
     }
     Err(Error::invalid("Incomplete or oversized message"))
+}
+
+pub(crate) fn identity(home: &Path) -> Result<Identity> {
+    if let Some(id) = Identity::read(home)? {
+        return Ok(id);
+    }
+    // Preserve the offline and old-collector diagnostics when no key exists.
+    call(home, Request::Status)?;
+    Identity::read(home)?.ok_or_else(|| {
+        Error::new(
+            "identity_key",
+            "Missing identity.key. Restart the collector to initialize a new identity.",
+        )
+    })
 }
 
 pub(crate) fn call(home: &Path, request: Request) -> Result<Response> {
@@ -218,11 +233,13 @@ impl LocalWatch {
     }
 }
 
-pub(crate) fn serve(
-    home: &Path,
-    mut store: Collector,
-    watch: Option<impl FnOnce(LocalWatch) -> Result<()> + Send + 'static>,
-) -> Result<()> {
+pub(crate) struct BoundHome {
+    _lock: File,
+    pub(crate) identity: Identity,
+    socket: PathBuf,
+}
+
+pub(crate) fn prepare(home: &Path) -> Result<BoundHome> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -245,6 +262,19 @@ pub(crate) fn serve(
         )
     })?;
     let socket = home.join(SOCKET);
+    Ok(BoundHome {
+        _lock: lock,
+        identity: Identity::initialize(home)?,
+        socket,
+    })
+}
+
+pub(crate) fn serve(
+    home: BoundHome,
+    mut store: Collector,
+    watch: Option<impl FnOnce(LocalWatch) -> Result<()> + Send + 'static>,
+) -> Result<()> {
+    let socket = home.socket;
     if let Ok(meta) = socket.symlink_metadata() {
         if !meta.file_type().is_socket() {
             return Err(Error::invalid(

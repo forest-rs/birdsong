@@ -5,6 +5,7 @@
 
 mod collector;
 mod event;
+mod identity;
 mod ipc;
 mod plugins;
 mod view;
@@ -201,8 +202,14 @@ fn run(cli: Cli) -> Result<()> {
             watch,
             display,
         } => {
+            if !watch && display != WatchOptions::default() {
+                return Err(Error::invalid(
+                    "Use serve --watch with --repo, --file, --interval or --count",
+                ));
+            }
+            let home = ipc::prepare(&home()?)?;
             let render = if watch {
-                let selection = display.filter.resolve()?;
+                let selection = display.filter.resolve(&home.identity)?;
                 Some(move |local: ipc::LocalWatch| {
                     show(
                         View::Who,
@@ -214,15 +221,10 @@ fn run(cli: Cli) -> Result<()> {
                     )
                 })
             } else {
-                if display != WatchOptions::default() {
-                    return Err(Error::invalid(
-                        "Use serve --watch with --repo, --file, --interval or --count",
-                    ));
-                }
                 None
             };
             return ipc::serve(
-                &home()?,
+                home,
                 Collector::new(lease_secs * 1000, edit_secs * 1000),
                 render,
             );
@@ -250,12 +252,24 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Command::Hook { host, sharing } => {
-            let event = event::normalize(host, io::stdin().lock(), sharing.files)?;
-            return publish(&home()?, event, cli.json);
+            let home = home()?;
+            let event = event::normalize(
+                &ipc::identity(&home)?,
+                host,
+                io::stdin().lock(),
+                sharing.files,
+            )?;
+            return publish(&home, event, cli.json);
         }
         Command::Report { host, sharing } => {
-            let event = event::report(host, io::stdin().lock(), sharing.files)?;
-            return publish(&home()?, event, cli.json);
+            let home = home()?;
+            let event = event::report(
+                &ipc::identity(&home)?,
+                host,
+                io::stdin().lock(),
+                sharing.files,
+            )?;
+            return publish(&home, event, cli.json);
         }
         Command::Who(filter) => (View::Who, filter, 0, Some(1)),
         Command::Attention(filter) => (View::Attention, filter, 0, Some(1)),
@@ -270,7 +284,7 @@ fn run(cli: Cli) -> Result<()> {
     let home = home()?;
     show(
         view,
-        filter.resolve()?,
+        filter.resolve(&ipc::identity(&home)?)?,
         interval,
         count,
         cli.json,

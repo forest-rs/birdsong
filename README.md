@@ -47,7 +47,15 @@ Reaching `--count` stops the combined process.
 The collector starts empty and keeps observations in memory. Its default
 socket is `~/.birdsong/collector.sock`. To isolate a group of clients, set
 `BIRDSONG_HOME` to the same short, absolute directory path in all processes.
-The collector creates the directory with mode 0700.
+The collector creates the directory with mode 0700. On first start it
+creates a random 32-byte `identity.key` (mode 0600). Keyed BLAKE3 gives
+each session, child and workspace a stable local handle across rebuilds
+and restarts. Keep the key in place. A different key changes every handle.
+Processes that can read the key can reproduce handles for guessed inputs.
+
+**Upgrading from an unversioned collector?** Stop it, update all Birdsong
+clients and restart the collector. The first upgrade changes handles once.
+The in-memory roster repopulates as agents report activity.
 
 ### Connect agents
 
@@ -156,8 +164,8 @@ a healthy collector with an empty roster returns
 
 Each row carries workspace name and ID, host and session handle, optional
 subagent handle, phase, `age_ms`, `expires_in_ms`, `files_enabled` and
-`recent_edits` with per-file ages. Handles are local correlation hints for
-this build. `sessions_with_files_disabled` counts sessions in workspace scope
+`recent_edits` with per-file ages. Handles are pseudonyms scoped to the
+collector home. `sessions_with_files_disabled` counts sessions in workspace scope
 before filtering. Zero conflicts cannot prove exclusive access.
 
 Failures return a nonzero exit code and, with `--json`, a versioned error

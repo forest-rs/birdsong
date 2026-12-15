@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -448,4 +448,63 @@ fn idle_connections_do_not_block_status_or_reports() {
     );
     assert_eq!(f.query(&["who"])["sessions"][0]["phase"], "working");
     drop(idle);
+}
+
+#[test]
+fn handles_survive_restarts_and_are_scoped_to_the_collector_home() {
+    let mut first = Fixture::new();
+    let mut second = Fixture::new();
+    let input = json!({"version":1,"session_id":"same","agent_id":"child","cwd":first.root,"phase":"ready"});
+    let ids = |f: &Fixture| {
+        let result = f.report(&["pi"], &input, true);
+        let rows = f.query(&["who", "--repo", input["cwd"].as_str().unwrap()]);
+        let row = &rows["sessions"][0];
+        assert_eq!(
+            row["session"], result["data"]["session"],
+            "client and collector agree"
+        );
+        (
+            row["session"]["id"].clone(),
+            row["session"]["agent"].clone(),
+            row["workspace"]["id"].clone(),
+        )
+    };
+    first.start();
+    let original = ids(&first);
+    let key = first.root.join("home/identity.key");
+    let meta = key.symlink_metadata().unwrap();
+    assert_eq!(meta.len(), 32);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    first.stop();
+    first.start();
+    assert_eq!(ids(&first), original);
+    second.start();
+    let different = ids(&second);
+    assert_ne!(different.0, original.0);
+    assert_ne!(different.1, original.1);
+    assert_ne!(different.2, original.2);
+}
+
+#[test]
+fn invalid_identity_key_is_never_replaced_silently() {
+    let f = Fixture::new();
+    let home = f.root.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = home.join("identity.key");
+    for (len, mode) in [(7, 0o600), (32, 0o644)] {
+        fs::write(&key, vec![0_u8; len]).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        let out = f
+            .command()
+            .args(["serve", "--watch", "--count", "1", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"],
+            "identity_key"
+        );
+        assert_eq!(fs::metadata(&key).unwrap().len(), len as u64);
+    }
 }

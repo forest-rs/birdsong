@@ -13,6 +13,7 @@ use super::{
     Event, Harness, MAX_FILE_BYTES, MAX_FILES, Phase, Session, read_input, relative_file,
     valid_file, workspace,
 };
+use crate::identity::Identity;
 use crate::{Error, Result};
 
 /// Only observations belong here. Birdsong derives identity, sharing policy and time.
@@ -28,7 +29,12 @@ struct ReportV1 {
     edits: Vec<String>,
 }
 
-pub(crate) fn report(host: Harness, reader: impl Read, share_files: bool) -> Result<Event> {
+pub(crate) fn report(
+    identity: &Identity,
+    host: Harness,
+    reader: impl Read,
+    share_files: bool,
+) -> Result<Event> {
     let bytes = read_input(reader)?;
     // Serde also accepts positional arrays for structs. Require a named object.
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -61,7 +67,7 @@ pub(crate) fn report(host: Harness, reader: impl Read, share_files: bool) -> Res
     if phase == Phase::Ended && !input.edits.is_empty() {
         return Err(Error::invalid("An ended session cannot report edits"));
     }
-    let (workspace, root) = workspace(&input.cwd)?;
+    let (workspace, root) = workspace(identity, &input.cwd)?;
     let mut edits = BTreeSet::new();
     for path in input.edits {
         if path.len() > MAX_FILE_BYTES || !valid_file(path.trim_start_matches("./")) {
@@ -77,7 +83,7 @@ pub(crate) fn report(host: Harness, reader: impl Read, share_files: bool) -> Res
         }
     }
     Ok(Event {
-        session: Session::new(host, &input.session_id, input.agent_id.as_deref()),
+        session: Session::new(identity, host, &input.session_id, input.agent_id.as_deref()),
         workspace,
         phase,
         files_enabled: share_files,

@@ -1,0 +1,104 @@
+// Copyright 2026 the birdsong Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Stable pseudonyms shared by clients of one collector home.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use crate::{Error, Result};
+
+const KEY_FILE: &str = "identity.key";
+
+pub(crate) struct Identity([u8; 32]);
+
+impl Identity {
+    #[cfg(test)]
+    pub(crate) const TEST: Self = Self([42; 32]);
+
+    pub(crate) fn read(home: &Path) -> Result<Option<Self>> {
+        let path = home.join(KEY_FILE);
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let dir = home.symlink_metadata()?;
+        if !dir.is_dir()
+            || dir.permissions().mode() & 0o077 != 0
+            || !meta.is_file()
+            || meta.permissions().mode() & 0o077 != 0
+            || meta.len() != 32
+        {
+            return Err(Error::new(
+                "identity_key",
+                "Expected a private collector directory and a 32-byte identity.key file (mode 0600).",
+            ));
+        }
+        let mut key = [0; 32];
+        File::open(path)?.read_exact(&mut key)?;
+        Ok(Some(Self(key)))
+    }
+
+    /// Only call under the collector lock. Clients never create or replace a key.
+    pub(crate) fn initialize(home: &Path) -> Result<Self> {
+        if let Some(id) = Self::read(home)? {
+            return Ok(id);
+        }
+        let mut key = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut key)?;
+        let temp = home.join(format!(".identity-{}.tmp", std::process::id()));
+        let mut file = File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)?;
+        // Publish the complete file atomically before accepting any connections.
+        let written = (|| {
+            file.write_all(&key)?;
+            file.sync_all()?;
+            fs::rename(&temp, home.join(KEY_FILE))
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&temp);
+            return Err(e.into());
+        }
+        Ok(Self(key))
+    }
+
+    /// The v1 encoding uses a fixed prefix and length-prefixed byte strings.
+    /// Keep the existing 16-character lowercase CLI and socket representation.
+    pub(crate) fn handle(&self, domain: &[u8], parts: &[&[u8]]) -> String {
+        let mut h = blake3::Hasher::new_keyed(&self.0);
+        h.update(b"birdsong/identity/v1\0");
+        for field in std::iter::once(domain).chain(parts.iter().copied()) {
+            h.update(&(field.len() as u64).to_le_bytes());
+            h.update(field);
+        }
+        h.finalize().to_hex()[..16].to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_v1_handles() {
+        let key = Identity::TEST;
+        let session = key.handle(b"session", &[b"codex", b"run-42"]);
+        assert_ne!(session, key.handle(b"session", &[b"code", b"xrun-42"]));
+        assert_ne!(session, key.handle(b"agent", &[b"codex", b"run-42"]));
+        assert_ne!(
+            session,
+            Identity([43; 32]).handle(b"session", &[b"codex", b"run-42"])
+        );
+        let workspace = key.handle(b"workspace", &[b"/work/forest"]);
+        let agent = key.handle(b"agent", &[b"codex", b"run-42", b"child"]);
+        assert_eq!(session, "b1c226fa4171bf61");
+        assert_eq!(workspace, "13fb53e2e66ed596");
+        assert_eq!(agent, "77689fca409a5834");
+    }
+}
