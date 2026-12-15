@@ -4,7 +4,7 @@
 //! Run the real plugin commands against a disposable collector.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -309,4 +309,125 @@ fn reports_reject_outside_paths_and_unknown_versions_before_publication() {
         "invalid_input"
     );
     assert_eq!(f.query(&["status"])["sequence"], 0);
+}
+
+#[test]
+fn combined_watch_serves_clients_and_only_filters_its_display() {
+    let mut f = Fixture::new();
+    let mut child = f
+        .command()
+        .args([
+            "serve",
+            "--watch",
+            "--json",
+            "--repo",
+            ".",
+            "--file",
+            "lib.rs",
+            "--interval",
+            "1",
+            "--lease-secs",
+            "30",
+            "--edit-secs",
+            "20",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    f.server = Some(child);
+
+    // Wait for rendered frames rather than guessing when the listener is ready.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let sample = || {
+        let line = rx.recv_timeout(Duration::from_secs(6)).unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["ok"], true, "expected successful roster");
+        assert_eq!(frame["version"], 1, "expected the usual JSON envelope");
+        frame["data"].clone()
+    };
+    assert_eq!(sample(), f.query(&["watch", "--count", "1"]));
+    let status = f.query(&["status"]);
+    assert_eq!(status["lease_ms"], 30000);
+    assert_eq!(status["edit_window_ms"], 20000);
+    let busy = f
+        .command()
+        .args(["serve", "--watch", "--count", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(!busy.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&busy.stderr).unwrap()["error"]["code"],
+        "busy"
+    );
+
+    let other = f.root.join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    f.report(
+        &["opencode", "--files"],
+        &json!({
+            "version":1,"session_id":"a","cwd":other,"phase":"working","edits":["lib.rs"]
+        }),
+        true,
+    );
+    f.report(
+        &["pi", "--files"],
+        &json!({
+            "version": 1, "session_id": "b", "cwd": f.root,
+            "phase": "editing", "edits": ["lib.rs", "secret.rs"]
+        }),
+        true,
+    );
+    assert_eq!(f.query(&["who"])["sessions"].as_array().unwrap().len(), 2);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let frame = loop {
+        let next = sample();
+        if next["sessions"] != json!([]) {
+            break next;
+        }
+        assert!(Instant::now() < deadline, "watch never showed the edit");
+    };
+    assert_eq!(frame["sessions"].as_array().unwrap().len(), 1);
+    let row = &frame["sessions"][0];
+    assert_eq!(row["session"]["host"], "pi");
+    assert_eq!(row["recent_edits"].as_array().unwrap().len(), 1);
+    assert_eq!(row["recent_edits"][0]["file"], "lib.rs");
+
+    f.stop();
+    reader.join().unwrap();
+    f.start();
+    assert_eq!(f.query(&["status"])["sessions"], 0);
+}
+
+#[test]
+fn finite_combined_watch_releases_the_socket_and_lock() {
+    let f = Fixture::new();
+    for args in [
+        vec!["serve", "--count", "1"],
+        vec!["serve", "--watch", "--repo", "missing", "--count", "1"],
+    ] {
+        let invalid = f.command().args(args).output().unwrap();
+        assert!(!invalid.status.success());
+        assert!(!f.root.join("home/collector.sock").exists());
+    }
+    for _ in 0..2 {
+        let output = f
+            .command()
+            .args(["serve", "--watch", "--count", "1"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.matches("Birdsong  /  Roster").count(), 1);
+        assert!(!text.contains('\x1b'));
+        assert!(!f.root.join("home/collector.sock").exists());
+    }
 }

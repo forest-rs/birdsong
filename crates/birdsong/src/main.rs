@@ -18,10 +18,10 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use collector::Collector;
-use event::{Harness, Host};
+use collector::{Collector, Row};
+use event::{Harness, Host, Workspace};
 use ipc::{Request, Response};
-use view::{Filter, Roster, View};
+use view::{Filter, Roster, Selection, View};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -63,7 +63,7 @@ impl From<io::Error> for Error {
 #[command(
     version,
     about = "Local presence for independent coding agents",
-    after_help = "Start with 'birdsong serve', then 'birdsong watch'. Agents can query 'birdsong who --repo . --json'."
+    after_help = "Run 'birdsong serve --watch' for a collector and live roster in one terminal. Agents can query 'birdsong who --repo . --json'."
 )]
 struct Cli {
     /// Emit versioned JSON. Watch writes one object per sample.
@@ -93,7 +93,7 @@ enum Command {
     Plugins(plugins::Plugins),
     /// Diagnose collector connectivity and host plugin setup.
     Doctor,
-    /// Run the foreground collector until interrupted.
+    /// Run the foreground collector, optionally with a live roster.
     Serve {
         /// Expire a session after this many seconds without a signal.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
@@ -101,6 +101,11 @@ enum Command {
         /// Keep recent edit signals for this many seconds, capped by the lease.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
         edit_secs: u64,
+        /// Show the live roster in this terminal. Stopping it also stops the collector.
+        #[arg(long)]
+        watch: bool,
+        #[command(flatten, next_help_heading = "Display options (require --watch)")]
+        display: WatchOptions,
     },
     /// List sessions and recent edits.
     Who(Filter),
@@ -109,16 +114,7 @@ enum Command {
     /// Find multiple sessions that recently edited the same file.
     Conflicts(Filter),
     /// Refresh the roster until interrupted.
-    Watch {
-        #[command(flatten)]
-        filter: Filter,
-        /// Seconds between samples.
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=3600))]
-        interval: u64,
-        /// Stop after this many samples.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        count: Option<u64>,
-    },
+    Watch(WatchOptions),
     /// Check collector availability, lease settings and event counts.
     Status,
     /// Read one host lifecycle event from stdin. Plugins use this command.
@@ -138,6 +134,20 @@ enum Command {
         #[command(flatten)]
         sharing: Sharing,
     },
+}
+
+const DEFAULT_INTERVAL: u64 = 2;
+
+#[derive(clap::Args, Default, PartialEq)]
+struct WatchOptions {
+    #[command(flatten)]
+    filter: Filter,
+    /// Seconds between samples (default 2).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    interval: Option<u64>,
+    /// Stop after this many samples.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    count: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -188,10 +198,33 @@ fn run(cli: Cli) -> Result<()> {
         Command::Serve {
             lease_secs,
             edit_secs,
+            watch,
+            display,
         } => {
+            let render = if watch {
+                let selection = display.filter.resolve()?;
+                Some(move |local: ipc::LocalWatch| {
+                    show(
+                        View::Who,
+                        selection,
+                        display.interval.unwrap_or(DEFAULT_INTERVAL),
+                        display.count,
+                        cli.json,
+                        |scope| local.rows(scope),
+                    )
+                })
+            } else {
+                if display != WatchOptions::default() {
+                    return Err(Error::invalid(
+                        "Use serve --watch with --repo, --file, --interval or --count",
+                    ));
+                }
+                None
+            };
             return ipc::serve(
                 &home()?,
                 Collector::new(lease_secs * 1000, edit_secs * 1000),
+                render,
             );
         }
         Command::Status => {
@@ -227,19 +260,46 @@ fn run(cli: Cli) -> Result<()> {
         Command::Who(filter) => (View::Who, filter, 0, Some(1)),
         Command::Attention(filter) => (View::Attention, filter, 0, Some(1)),
         Command::Conflicts(filter) => (View::Conflicts, filter, 0, Some(1)),
-        Command::Watch {
-            filter,
-            interval,
-            count,
-        } => (View::Who, filter, interval, count),
+        Command::Watch(display) => (
+            View::Who,
+            display.filter,
+            display.interval.unwrap_or(DEFAULT_INTERVAL),
+            display.count,
+        ),
     };
     let home = home()?;
-    let selection = filter.resolve()?;
+    show(
+        view,
+        filter.resolve()?,
+        interval,
+        count,
+        cli.json,
+        |scope| {
+            let Response::Roster(rows) = ipc::call(&home, Request::Roster(scope))? else {
+                return Err(Error::invalid("Expected a roster"));
+            };
+            Ok(rows)
+        },
+    )
+}
+
+fn show(
+    view: View,
+    selection: Selection,
+    interval: u64,
+    count: Option<u64>,
+    json: bool,
+    rows: impl Fn(Option<Workspace>) -> Result<Vec<Row>>,
+) -> Result<()> {
     let tty = io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     for n in 1.. {
-        let roster = Roster::fetch(&home, view, &selection)?;
-        if cli.json {
+        let roster = Roster::select(
+            rows(selection.workspace.clone())?,
+            view,
+            selection.file.as_deref(),
+        );
+        if json {
             emit(&roster)?;
         } else {
             let prefix = if tty && interval > 0 {

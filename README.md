@@ -28,14 +28,22 @@ It requires no agent account or plugin installation.
 
 ## Use it locally
 
-Install the CLI and start a foreground collector.
+Install the CLI and run the collector and live roster in one terminal.
 
 ```sh
 cargo install --locked --path crates/birdsong
-birdsong serve
+birdsong serve --watch
 ```
 
-In another terminal, run `birdsong watch`. Use Ctrl+C to stop either command.
+Press Ctrl+C to stop both. To keep collecting when you close the roster,
+run `birdsong serve` separately and connect with `birdsong watch`.
+If a collector is already running, use `birdsong watch` to attach to it.
+
+`serve --watch` accepts the same `--repo`, `--file`, `--interval`, `--count`
+and `--json` options as `watch`. Filters affect only the display. The
+collector still accepts reports and queries across all workspaces.
+Reaching `--count` stops the combined process.
+
 The collector starts empty and keeps observations in memory. Its default
 socket is `~/.birdsong/collector.sock`. To isolate a group of clients, set
 `BIRDSONG_HOME` to the same short, absolute directory path in all processes.

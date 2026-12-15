@@ -5,10 +5,10 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -82,7 +82,33 @@ fn handle(store: &mut Collector, request: Request, now: u64) -> Result<Response>
     })
 }
 
-pub(crate) fn serve(home: &Path, mut store: Collector) -> Result<()> {
+// The collector is the only writer. A local watch requests one sample at a
+// time, then renders and sleeps on its own thread outside the request loop.
+enum Work {
+    Connection(UnixStream),
+    Sample(Option<Workspace>, mpsc::Sender<Vec<Row>>),
+    WatchStopped(Result<()>),
+    ListenerStopped,
+}
+
+pub(crate) struct LocalWatch(SyncSender<Work>);
+
+impl LocalWatch {
+    pub(crate) fn rows(&self, scope: Option<Workspace>) -> Result<Vec<Row>> {
+        let (reply, response) = mpsc::channel();
+        let stopped = || Error::new("listener", "Collector stopped");
+        self.0
+            .send(Work::Sample(scope, reply))
+            .map_err(|_| stopped())?;
+        response.recv().map_err(|_| stopped())
+    }
+}
+
+pub(crate) fn serve(
+    home: &Path,
+    mut store: Collector,
+    watch: Option<impl FnOnce(LocalWatch) -> Result<()> + Send + 'static>,
+) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -114,15 +140,25 @@ pub(crate) fn serve(home: &Path, mut store: Collector) -> Result<()> {
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
-    eprintln!("Birdsong listening on {}", socket.display());
+    let bound = socket.symlink_metadata()?;
+
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (tx, rx) = mpsc::sync_channel(32);
+    if let Some(watch) = watch {
+        let sender = tx.clone();
+        std::thread::spawn(move || {
+            let result = watch(LocalWatch(sender.clone()));
+            let _ = sender.send(Work::WatchStopped(result));
+        });
+    } else {
+        eprintln!("Birdsong listening on {}", socket.display());
+    }
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             match conn {
                 Ok(stream) => {
-                    if tx.send(stream).is_err() {
+                    if tx.send(Work::Connection(stream)).is_err() {
                         break;
                     }
                 }
@@ -130,6 +166,7 @@ pub(crate) fn serve(home: &Path, mut store: Collector) -> Result<()> {
                 Err(_) => break,
             }
         }
+        let _ = tx.send(Work::ListenerStopped);
     });
     loop {
         store.maintenance(now());
@@ -137,7 +174,22 @@ pub(crate) fn serve(home: &Path, mut store: Collector) -> Result<()> {
             .next_expiry_ms()
             .map_or(60_000, |end| end.saturating_sub(now()));
         match rx.recv_timeout(Duration::from_millis(wait)) {
-            Ok(mut stream) => {
+            Ok(Work::Sample(scope, reply)) => {
+                let at = now();
+                store.maintenance(at);
+                let _ = reply.send(store.rows(scope, at));
+            }
+            Ok(Work::WatchStopped(result)) => {
+                // Only unlink our own socket, while still holding the collector lock.
+                if socket
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.dev() == bound.dev() && m.ino() == bound.ino())
+                {
+                    fs::remove_file(&socket)?;
+                }
+                return result;
+            }
+            Ok(Work::Connection(mut stream)) => {
                 let response = receive(&stream, REQUEST_MAX)
                     .and_then(|request| handle(&mut store, request, now()))
                     .unwrap_or_else(Response::Failed);
@@ -145,7 +197,7 @@ pub(crate) fn serve(home: &Path, mut store: Collector) -> Result<()> {
                 let _ = send(&mut stream, &response);
             }
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(Work::ListenerStopped) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(Error::new("listener", "Listener stopped"));
             }
         }

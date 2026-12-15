@@ -22,3 +22,5 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 - Publish presence from independent adapters with `birdsong report <host>`
   and v1 JSON. Consumers should accept additional strings in `session.host`.
   Restart the collector after upgrading before using new host names.
+- Run the collector and live roster in one terminal with `birdsong serve --watch`.
+  The standalone `serve` and `watch` commands remain available.

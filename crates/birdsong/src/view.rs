@@ -12,10 +12,9 @@ use serde::Serialize;
 
 use crate::collector::Row;
 use crate::event::{Phase, Session, Workspace, relative_file, workspace};
-use crate::ipc::{Request, Response, call};
 use crate::{Error, Result};
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default, PartialEq)]
 pub(crate) struct Filter {
     /// Scope to the checkout containing DIR (default all checkouts).
     #[arg(long, value_name = "DIR")]
@@ -76,15 +75,7 @@ pub(crate) struct Roster {
 }
 
 impl Roster {
-    pub(crate) fn fetch(home: &std::path::Path, view: View, selection: &Selection) -> Result<Self> {
-        let Response::Roster(rows) = call(home, Request::Roster(selection.workspace.clone()))?
-        else {
-            return Err(Error::invalid("Expected a roster"));
-        };
-        Ok(Self::select(rows, view, selection.file.as_deref()))
-    }
-
-    fn select(mut sessions: Vec<Row>, view: View, file: Option<&str>) -> Self {
+    pub(crate) fn select(mut sessions: Vec<Row>, view: View, file: Option<&str>) -> Self {
         let sessions_with_files_disabled = sessions.iter().filter(|s| !s.files_enabled).count();
         if let Some(file) = file {
             for row in &mut sessions {
