@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -430,4 +431,21 @@ fn finite_combined_watch_releases_the_socket_and_lock() {
         assert!(!text.contains('\x1b'));
         assert!(!f.root.join("home/collector.sock").exists());
     }
+}
+
+#[test]
+fn idle_connections_do_not_block_status_or_reports() {
+    let mut f = Fixture::new();
+    f.start();
+    let idle: Vec<_> = (0..6)
+        .map(|_| UnixStream::connect(f.root.join("home/collector.sock")).unwrap())
+        .collect();
+    assert_eq!(f.query(&["status"])["sessions"], 0);
+    f.report(
+        &["pi"],
+        &json!({"version":1,"cwd":f.root,"session_id":"s","phase":"working"}),
+        true,
+    );
+    assert_eq!(f.query(&["who"])["sessions"][0]["phase"], "working");
+    drop(idle);
 }

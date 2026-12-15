@@ -4,11 +4,12 @@
 //! One bounded JSON request and reply per connection on a per-user socket.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -20,6 +21,7 @@ use crate::{Error, Result};
 const SOCKET: &str = "collector.sock";
 const REQUEST_MAX: u64 = 128 * 1024;
 const RESPONSE_MAX: u64 = 16 * 1024 * 1024;
+const WORKERS: usize = 16;
 const TIMEOUT: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,24 +39,68 @@ pub(crate) enum Response {
     Failed(Error),
 }
 
+fn timeout() -> Error {
+    Error::new(
+        "timeout",
+        "Collector request timed out. Check birdsong status and retry.",
+    )
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(timeout)
+}
+
+fn socket_error(err: io::Error) -> Error {
+    match err.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => timeout(),
+        _ => err.into(),
+    }
+}
+
+// Socket timeouts apply to a single system call. Keep a deadline across
+// short reads and writes so a slow peer cannot hold a worker indefinitely.
 fn send(stream: &mut UnixStream, message: &impl Serialize) -> Result<()> {
     let mut bytes =
         serde_json::to_vec(message).map_err(|_| Error::invalid("Cannot encode message"))?;
     bytes.push(b'\n');
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.write_all(&bytes)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let n = stream.write(rest).map_err(socket_error)?;
+        if n == 0 {
+            return Err(Error::new("io", "Collector connection closed"));
+        }
+        rest = &rest[n..];
+    }
     Ok(())
 }
 
-fn receive<T: DeserializeOwned>(stream: &UnixStream, max: u64) -> Result<T> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
+fn receive<T: DeserializeOwned>(stream: &mut UnixStream, max: u64, deadline: Instant) -> Result<T> {
     let mut line = Vec::new();
-    BufReader::new(stream.take(max)).read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') {
-        return Err(Error::invalid("Incomplete or oversized message"));
+    let mut chunk = [0; 8192];
+    while (line.len() as u64) < max {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let n = stream.read(&mut chunk).map_err(socket_error)?;
+        if n == 0 {
+            break;
+        }
+        let part = &chunk[..n];
+        let end = part.iter().position(|&b| b == b'\n');
+        let len = end.unwrap_or(n);
+        if (line.len() + len) as u64 >= max {
+            break;
+        }
+        line.extend_from_slice(&part[..len]);
+        if end.is_some() {
+            return serde_json::from_slice(&line)
+                .map_err(|_| Error::invalid("Invalid message. Check CLI and collector versions."));
+        }
     }
-    serde_json::from_slice(&line)
-        .map_err(|_| Error::invalid("Invalid message. Check CLI and collector versions."))
+    Err(Error::invalid("Incomplete or oversized message"))
 }
 
 pub(crate) fn call(home: &Path, request: Request) -> Result<Response> {
@@ -67,7 +113,7 @@ pub(crate) fn call(home: &Path, request: Request) -> Result<Response> {
         )
     })?;
     send(&mut stream, &request)?;
-    match receive(&stream, RESPONSE_MAX)? {
+    match receive(&mut stream, RESPONSE_MAX, Instant::now() + TIMEOUT)? {
         Response::Failed(err) => Err(err),
         response => Ok(response),
     }
@@ -85,10 +131,58 @@ fn handle(store: &mut Collector, request: Request, now: u64) -> Result<Response>
 // The collector is the only writer. A local watch requests one sample at a
 // time, then renders and sleeps on its own thread outside the request loop.
 enum Work {
-    Connection(UnixStream),
+    Request {
+        request: Request,
+        reply: mpsc::Sender<Response>,
+        deadline: Instant,
+    },
     Sample(Option<Workspace>, mpsc::Sender<Vec<Row>>),
     WatchStopped(Result<()>),
     ListenerStopped,
+}
+
+fn dispatch(stream: &mut UnixStream, tx: &SyncSender<Work>) -> Result<Response> {
+    let deadline = Instant::now() + TIMEOUT;
+    let request = receive(stream, REQUEST_MAX, deadline)?;
+    let (reply, response) = mpsc::channel();
+    tx.try_send(Work::Request {
+        request,
+        reply,
+        deadline,
+    })
+    .map_err(|e| match e {
+        TrySendError::Full(_) => Error::new("busy", "Collector queue full. Retry shortly."),
+        TrySendError::Disconnected(_) => Error::new("unavailable", "Collector stopped"),
+    })?;
+    response
+        .recv_timeout(remaining(deadline)?)
+        .map_err(|e| match e {
+            RecvTimeoutError::Timeout => timeout(),
+            RecvTimeoutError::Disconnected => Error::new("unavailable", "Collector stopped"),
+        })
+}
+
+// Each worker owns at most one connection. Only parsed requests reach the
+// collector. Idle clients and slow readers never block its clock or render loop.
+fn listen(listener: UnixListener, tx: SyncSender<Work>) -> Result<()> {
+    let listener = Arc::new(listener);
+    for _ in 0..WORKERS {
+        let listener = Arc::clone(&listener);
+        let tx = tx.clone();
+        std::thread::Builder::new().spawn(move || {
+            loop {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let response = dispatch(&mut stream, &tx).unwrap_or_else(Response::Failed);
+                let _ = send(&mut stream, &response);
+            }
+            let _ = tx.send(Work::ListenerStopped);
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) struct LocalWatch(SyncSender<Work>);
@@ -154,20 +248,7 @@ pub(crate) fn serve(
     } else {
         eprintln!("Birdsong listening on {}", socket.display());
     }
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                Ok(stream) => {
-                    if tx.send(Work::Connection(stream)).is_err() {
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send(Work::ListenerStopped);
-    });
+    listen(listener, tx)?;
     loop {
         store.maintenance(now());
         let wait = store
@@ -189,17 +270,35 @@ pub(crate) fn serve(
                 }
                 return result;
             }
-            Ok(Work::Connection(mut stream)) => {
-                let response = receive(&stream, REQUEST_MAX)
-                    .and_then(|request| handle(&mut store, request, now()))
-                    .unwrap_or_else(Response::Failed);
-                // A disappearing hook must not terminate the collector.
-                let _ = send(&mut stream, &response);
+            Ok(Work::Request {
+                request,
+                reply,
+                deadline,
+            }) => {
+                let response = if Instant::now() >= deadline {
+                    Response::Failed(timeout())
+                } else {
+                    handle(&mut store, request, now()).unwrap_or_else(Response::Failed)
+                };
+                let _ = reply.send(response);
             }
             Err(RecvTimeoutError::Timeout) => continue,
             Ok(Work::ListenerStopped) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(Error::new("listener", "Listener stopped"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_have_a_stable_code() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            assert_eq!(socket_error(io::Error::from(kind)).code, "timeout");
+        }
+        assert_eq!(remaining(Instant::now()).unwrap_err().code, "timeout");
     }
 }

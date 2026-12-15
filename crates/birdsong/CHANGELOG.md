@@ -29,3 +29,5 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 - Scope Codex plugin checks to `birdsong-local`, show progress during setup
   and time out stalled host commands so other hosts can still run.
+- Keep the collector responsive during slow socket reads and writes.
+  Deadline failures now return `timeout` instead of a platform-specific `io` error.

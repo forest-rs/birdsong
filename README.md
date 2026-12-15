@@ -162,7 +162,7 @@ before filtering. Zero conflicts cannot prove exclusive access.
 
 Failures return a nonzero exit code and, with `--json`, a versioned error
 on stderr with `ok: false`, `error.code` and `error.message`. Codes include
-`unavailable`, `busy`, `capacity`, `invalid_input`, `io` and `usage`.
+`unavailable`, `busy`, `timeout`, `capacity`, `invalid_input`, `io` and `usage`.
 Run `birdsong status --json` from the agent environment to diagnose PATH,
 socket or sandbox access. To check a hook directly, pipe one host event to
 `birdsong hook codex --json` or `birdsong hook claude --json`.
@@ -201,6 +201,11 @@ on `PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
 32 distinct paths of up to 512 bytes each. The collector holds up to 4,096
 live session and file entries combined. It rejects an over-capacity update
 before changing the visible roster.
+
+Up to 16 workers handle socket reads and writes while one collector owns
+the roster. A socket read or write has a 750 ms budget. A `timeout` means
+the caller did not get a timely result. Check the roster before retrying
+a report because it may already have been applied.
 
 ## Development
 
