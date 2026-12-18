@@ -130,14 +130,14 @@ pub(crate) fn call(home: &Path, request: Request) -> Result<Response> {
 pub(crate) struct Remote(BufReader<UnixStream>);
 
 impl Remote {
-    pub(crate) fn open(home: &Path, scope: Option<Workspace>) -> Result<Self> {
-        let stream = connect(home, Request::Subscribe(scope))?;
+    pub(crate) fn open(home: &Path, request: Request) -> Result<Self> {
+        let stream = connect(home, request)?;
         // The server sends a tick after each idle second.
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         Ok(Self(BufReader::new(stream)))
     }
 
-    pub(crate) fn next(&mut self) -> Result<Option<Batch>> {
+    pub(crate) fn next(&mut self) -> Result<Option<crate::replication::Packet>> {
         // A single read may contain many frames. Preserve the unread suffix.
         let mut line = Vec::new();
         (&mut self.0)
@@ -173,7 +173,7 @@ fn handle(store: &mut Collector, request: Request, now: u64) -> Result<Reply> {
         Request::Report(event) => Response::Received(store.apply(event, now)?),
         Request::Roster(scope) => Response::Roster(store.rows(scope, now)),
         Request::Status => Response::Status(store.status(now)),
-        Request::Subscribe(scope) => return store.subscribe(scope, now).map(Reply::Stream),
+        Request::Watch(request) => return store.watch(request, now).map(Reply::Stream),
     }))
 }
 
@@ -190,7 +190,7 @@ pub(super) enum Work {
 
 fn write_stream(mut stream: UnixStream, mut subscription: Subscription) {
     loop {
-        let response = match subscription.next() {
+        let response = match subscription.packet() {
             Ok(batch) => Response::Update(batch),
             Err(err) => {
                 let _ = send(&mut stream, &protocol::frame(Response::Failed(err)));

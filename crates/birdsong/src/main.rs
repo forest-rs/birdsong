@@ -16,6 +16,7 @@ mod identity;
 mod ipc;
 mod model;
 mod plugins;
+mod replication;
 mod stream;
 mod ui;
 mod view;
@@ -237,9 +238,13 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
+            // Watch positions are scoped to a single lifetime of the collector.
+            let mut epoch = [0; 8];
+            io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut epoch)?;
+            let epoch = u64::from_le_bytes(epoch);
             return ipc::serve(
                 home,
-                Collector::new(lease_secs * 1000, edit_secs * 1000)
+                Collector::with_epoch(lease_secs * 1000, edit_secs * 1000, epoch)
                     .with_approval_lease(approval_secs * 1000),
                 #[cfg(feature = "lan")]
                 listen,

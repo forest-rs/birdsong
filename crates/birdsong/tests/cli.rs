@@ -800,14 +800,16 @@ fn streaming_connections_leave_workers_available_and_stop_on_disconnect() {
         writeln!(
             socket,
             "{}",
-            json!({"version":1,"payload":{"Subscribe":null}})
+            json!({"version":1,"payload":{"Watch":{"Subscribe":{"scope":"All","generation":1}}}})
         )
         .unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["payload"]["Update"]["rows"], json!([]));
+        let baseline = &response["payload"]["Update"]["event"]["Baseline"];
+        assert_eq!(baseline["generation"], 1);
+        assert_eq!(baseline["snapshots"], json!([]));
         streams.push(reader);
     }
     assert_eq!(streams.len(), 17);

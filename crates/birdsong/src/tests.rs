@@ -33,7 +33,7 @@ fn hook_allowlist_excludes_payload_and_paths_by_default() {
 }
 
 #[test]
-fn edit_window_is_independent_of_coalesced_heartbeats() {
+fn edit_window_is_independent_of_sequenced_heartbeats() {
     let mut store = Collector::new(100, 30);
     let initial = store
         .apply(signal(Host::Claude, "PostToolUse", true), 10)
@@ -42,7 +42,7 @@ fn edit_window_is_independent_of_coalesced_heartbeats() {
     let refreshed = store
         .apply(signal(Host::Claude, "UserPromptSubmit", true), 31)
         .unwrap();
-    assert_eq!(initial.sequence, refreshed.sequence);
+    assert_eq!(initial.sequence + 1, refreshed.sequence);
     store.maintenance(40);
     let rows = store.rows(None, 40);
     assert_eq!(rows.len(), 1);
@@ -52,7 +52,7 @@ fn edit_window_is_independent_of_coalesced_heartbeats() {
     store.maintenance(131);
     assert_eq!(store.status(131).sessions, 0);
     assert_eq!(store.status(131).expired, 2);
-    assert_eq!(store.status(131).refreshed, 1);
+    assert_eq!(store.status(131).recorded, 3);
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn external_reports_use_collector_time_and_lease_expiry() {
     let mut next = input;
     next["edits"] = json!([]);
     let second = store.apply(report(&next, true).unwrap(), 15).unwrap();
-    assert_eq!(first.sequence, second.sequence);
+    assert_eq!(first.sequence + 1, second.sequence);
     store.maintenance(30);
     assert!(store.rows(None, 30)[0].recent_edits.is_empty());
     store.maintenance(100);
@@ -361,7 +361,7 @@ fn subscribers_follow_refresh_edit_expiry_and_session_expiry() {
         .apply(signal(Host::Claude, "UserPromptSubmit", true), 31)
         .unwrap();
     let refreshed = stream.next().unwrap().unwrap();
-    assert_eq!(change.sequence, refreshed.sequence);
+    assert_eq!(change.sequence + 1, refreshed.sequence);
     assert_eq!(refreshed.rows[0].expires_in_ms, 100);
     store.maintenance(40);
     let expiry = stream.next().unwrap().unwrap();
@@ -412,7 +412,7 @@ fn approval_refresh_resume_and_end_use_the_actual_deadline() {
     let first = store.apply(request(), 0).unwrap();
     assert_eq!(
         store.apply(request(), 200).unwrap().sequence,
-        first.sequence
+        first.sequence + 1
     );
     assert_eq!(store.next_expiry_ms(), Some(800));
     store
@@ -433,4 +433,54 @@ fn approval_refresh_resume_and_end_use_the_actual_deadline() {
             .approval_lease_ms,
         Some(100)
     );
+}
+
+#[test]
+fn scoped_watches_skip_unrelated_traffic_then_refresh_without_a_gap() {
+    let mut store = Collector::new(1000, 100);
+    let event = || signal(Host::Claude, "PermissionRequest", false);
+    store.apply(event(), 0).unwrap();
+    let mut feed = store.subscribe(Some(event().workspace), 1).unwrap();
+    let baseline = feed.next().unwrap().unwrap();
+    assert_eq!(baseline.rows[0].age_ms, 1);
+    for n in 2..70 {
+        let mut other = signal(Host::Codex, "SessionStart", false);
+        other.workspace.id = "eeeeeeeeeeeeeeee".into();
+        store.apply(other, n).unwrap();
+    }
+    let changed = store.apply(event(), 70).unwrap();
+    let delta = feed.next().unwrap().unwrap();
+    assert_eq!(delta.sequence, changed.sequence);
+    assert_eq!(delta.rows[0].age_ms, 0);
+    assert_eq!(delta.rows[0].expires_in_ms, 3_600_000);
+}
+
+#[test]
+fn wire_mirror_applies_a_checkout_move_atomically_and_rejects_gaps() {
+    use crate::replication::{Mirror, Scope};
+    let mut store = Collector::new(100, 30);
+    let mut mirror = Mirror::default();
+    let mut stream = store.watch(mirror.begin(&Scope::All), 0).unwrap();
+    let baseline = stream.packet().unwrap().unwrap();
+    assert!(mirror.apply(baseline).unwrap().unwrap().baseline);
+    let edit = || signal(Host::Codex, "PostToolUse", true);
+    store.apply(edit(), 1).unwrap();
+    let first = stream.packet().unwrap().unwrap();
+    let row = mirror.apply(first.clone()).unwrap().unwrap();
+    assert_eq!(row.rows[0].recent_edits.len(), 1);
+    assert!(mirror.apply(first).unwrap().is_none());
+    let mut next = edit();
+    next.workspace.id = "cccccccccccccccc".into();
+    store.apply(next, 2).unwrap();
+    let moved = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!((moved.removed.len(), moved.rows.len()), (1, 1));
+    assert_eq!(moved.rows[0].recent_edits.len(), 1);
+    store.apply(edit(), 3).unwrap();
+    let _missed = stream.packet().unwrap().unwrap();
+    store.apply(edit(), 4).unwrap();
+    let err = mirror.apply(stream.packet().unwrap().unwrap()).unwrap_err();
+    assert_eq!(err.code, Code::StreamClosed);
 }

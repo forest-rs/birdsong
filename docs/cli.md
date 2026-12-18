@@ -22,9 +22,10 @@ Processes that can read the key can reproduce handles for guessed inputs.
 ## Upgrading
 
 Stop the old collector, replace the CLI and start `birdsong serve` again.
-The in-memory roster repopulates as agents report. A collector built before
-subscriptions can still answer one-shot queries and return `protocol_mismatch`
-for `watch` or `subscribe`. Keep `identity.key` in your collector directory.
+The in-memory roster repopulates as agents report. Upgrade both sides for `watch` and `subscribe`. This
+branch uses the same `ruthere_wire` v1 watch protocol over Unix sockets and
+WebTransport. The public CLI still emits Birdsong v1 JSON. A mixed installation
+can return `protocol_mismatch` for live commands. Keep `identity.key` in your collector directory.
 If you used a build from before keyed IDs, handles change once.
 
 The Codex plugin has its own version. If `birdsong doctor` flags Codex
@@ -129,7 +130,9 @@ A session key includes the host, session ID and optional agent handle.
 `--file` restricts results to sessions with a recent edit to that file.
 Leaving a view can mean expiry, a checkout change or disabled sharing.
 A cleared alert does not prove that a human approved anything or that
-a file is free. Repeated observations refresh leases silently.
+a file is free. Repeated observations refresh leases silently. They now advance the
+collector sequence and count as recorded publications. The watch client
+updates its timing without repeating attention or conflict alerts.
 
 The sequence comes from the collector. Filtering and multi-entry changes
 can skip numbers. Sequences reset on restart. There is no durable replay.

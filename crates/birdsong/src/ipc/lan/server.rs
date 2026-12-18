@@ -100,7 +100,7 @@ async fn serve(incoming: IncomingSession, tx: SyncSender<Work>, token: blake3::H
         Err(err) => Response::Failed(err),
         Ok(Reply::Stream(mut subscription)) => loop {
             let Ok((sub, update)) = tokio::task::spawn_blocking(move || {
-                let update = subscription.next();
+                let update = subscription.packet();
                 (subscription, update)
             })
             .await

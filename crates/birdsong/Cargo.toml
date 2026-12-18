@@ -19,6 +19,7 @@ lan = ["dep:tokio", "dep:wtransport"]
 blake3.workspace = true
 clap.workspace = true
 ruthere.workspace = true
+ruthere_wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { optional = true, workspace = true }

@@ -148,14 +148,14 @@ impl Phase {
     }
 }
 
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Signal {
     pub(crate) phase: Phase,
     pub(crate) files_enabled: bool,
 }
 
-#[cfg(unix)]
+ruthere_wire::impl_wire_extension!(Signal);
+
 impl ruthere::ExtensionFacet for Signal {
     type Kind = ();
     fn kind(&self) {}

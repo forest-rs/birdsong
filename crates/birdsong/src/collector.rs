@@ -3,25 +3,25 @@
 
 //! Single owner of presence, leases and the server clock.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ruthere::{
-    Activity, EntryView, Expiry, InMemoryStore, PresenceAddress, PresenceUpdate, Schema, Timestamp,
+    Activity, EntryView, Expiry, PresenceAddress, PresenceUpdate, RefreshPolicy, Timestamp,
     Visibility, WatchScope,
 };
 
 use crate::Code;
-use crate::event::{Event, Harness, MAX_FILES, Phase, Session, Signal, Workspace, valid_file};
+use crate::event::{Event, MAX_FILES, Phase, Signal, Workspace, valid_file};
 use crate::feed::{Feed, Subscription};
-use crate::model::{Batch, Edit, Receipt, Row, Status};
+use crate::model::{Edit, Receipt, Row, Status};
 use crate::{Error, Result};
 
-type Presence = Schema<Session, Workspace, String, Harness, (), Signal>;
+use crate::replication::{MAX_ENTRIES, Presence, limits};
+use ruthere_wire::{ClockDomain, v1::WireWatchRequest, watch::WatchHost};
 pub(crate) const DEFAULT_APPROVAL_SECS: u64 = 3600;
-const MAX_ENTRIES: usize = 4096;
 
 pub(crate) struct Collector {
-    store: InMemoryStore<Presence>,
+    host: WatchHost<Presence>,
     feed: Feed,
     lease_ms: u64,
     approval_lease_ms: u64,
@@ -29,9 +29,16 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
+    #[cfg(test)]
     pub(crate) fn new(lease_ms: u64, edit_window_ms: u64) -> Self {
+        Self::with_epoch(lease_ms, edit_window_ms, 1)
+    }
+
+    pub(crate) fn with_epoch(lease_ms: u64, edit_window_ms: u64, epoch: u64) -> Self {
         Self {
-            store: InMemoryStore::new(),
+            host: WatchHost::new(epoch, ClockDomain::MonotonicMillis)
+                .with_refresh_policy(RefreshPolicy::Record)
+                .with_limits(limits()),
             feed: Feed::default(),
             lease_ms,
             approval_lease_ms: lease_ms.max(DEFAULT_APPROVAL_SECS * 1000),
@@ -45,70 +52,40 @@ impl Collector {
     }
 
     pub(crate) fn maintenance(&mut self, now: u64) {
-        let before = self.store.last_sequence();
-        if self.store.expire(Timestamp::new(now)) > 0 {
-            self.flush(before, now, None);
+        let before = self.host.server().last_sequence();
+        if self.host.expire(Timestamp::new(now)) > 0 {
+            self.flush(before, now);
         }
     }
 
     pub(crate) fn subscribe(&mut self, scope: Option<Workspace>, now: u64) -> Result<Subscription> {
-        self.feed.check_capacity()?;
-        let initial = Batch {
-            baseline: true,
-            sequence: self.store.last_sequence(),
-            at_ms: now,
-            rows: self.rows(scope.clone(), now),
-            removed: Vec::new(),
-        };
-        self.feed.register(scope, initial)
+        let scope = scope.map_or(WatchScope::All, WatchScope::Context);
+        let mut mirror = crate::replication::Mirror::default();
+        let request = mirror.begin(&scope);
+        let mut subscription = self.watch(request, now)?;
+        subscription.attach(mirror);
+        Ok(subscription)
     }
 
-    // Fold the changes from one report or expiry sweep before exposing them.
-    // A heartbeat updates the row's clock even when ruthere coalesces it.
-    fn flush(&mut self, before: u64, now: u64, refresh: Option<Session>) {
-        let sequence = self.store.last_sequence();
-        if self.feed.active() {
-            let mut subjects: BTreeSet<_> = refresh.iter().collect();
-            let mut removed = BTreeSet::new();
-            let changes = self
-                .store
-                .iter_changes_since(before)
-                .expect("only compact after fan-out");
-            for change in changes {
-                let address = change.address();
-                subjects.insert(&address.subject);
-                removed.insert((&address.context, &address.subject));
-            }
-            if !subjects.is_empty() {
-                let entries = subjects.iter().flat_map(|s| {
-                    self.store
-                        .entries_in_scope(&WatchScope::Subject((*s).clone()))
-                });
-                let rows = Self::materialize(entries, now);
-                for row in &rows {
-                    removed.remove(&(&row.workspace, &row.session));
-                }
-                self.feed.publish(Batch {
-                    baseline: false,
-                    sequence,
-                    at_ms: now,
-                    removed: removed
-                        .into_iter()
-                        .map(|(w, s)| (w.clone(), s.clone()))
-                        .collect(),
-                    rows,
-                });
-            }
-        }
-        self.store.discard_changes();
+    pub(crate) fn watch(
+        &mut self,
+        request: WireWatchRequest<Presence>,
+        now: u64,
+    ) -> Result<Subscription> {
+        self.feed.register(&self.host, request, now)
+    }
+
+    fn flush(&mut self, before: u64, now: u64) {
+        self.feed.publish(&self.host, before, now);
+        self.host.discard_changes();
     }
 
     pub(crate) fn next_expiry_ms(&self) -> Option<u64> {
-        self.store.next_expiry().map(Timestamp::get)
+        self.host.next_expiry().map(Timestamp::get)
     }
 
     pub(crate) fn status(&self, now: u64) -> Status {
-        let stats = self.store.stats();
+        let stats = self.host.stats();
         Status {
             uptime_ms: now,
             lease_ms: self.lease_ms,
@@ -146,22 +123,22 @@ impl Collector {
             return Err(Error::invalid("Invalid presence metadata"));
         }
 
-        let before = self.store.last_sequence();
+        let before = self.host.server().last_sequence();
         let scope = WatchScope::Subject(session.clone());
         let removed = if phase == Phase::Ended && session.agent.is_none() {
             // A parent and its children may have moved to different checkouts.
-            self.store.retract_where(|key| {
+            self.host.retract_where(|key| {
                 let actor = &key.address.subject;
                 actor.host == session.host && actor.id == session.id
             })
         } else if phase == Phase::Ended {
-            self.store.retract_scope(&scope)
+            self.host.retract_scope(&scope)
         } else {
             // One workspace per actor. Count entries that will survive before
             // mutating anything, including when switching off file sharing.
             let mut replace = false;
             let mut retained_files = 0;
-            for entry in self.store.entries_in_scope(&scope) {
+            for entry in self.host.server().store().entries_in_scope(&scope) {
                 let address = entry.address();
                 if address.context != workspace || (!files_enabled && address.resource.is_some()) {
                     replace = true;
@@ -173,7 +150,7 @@ impl Collector {
                     retained_files += 1;
                 }
             }
-            let others = self.store.len() - self.store.len_in_scope(&scope);
+            let others = self.host.server().len() - self.host.server().len_in_scope(&scope);
             let retained = if replace { 0 } else { retained_files };
             if others + 1 + retained + edits.len() > MAX_ENTRIES {
                 return Err(Error::new(
@@ -182,7 +159,7 @@ impl Collector {
                 ));
             }
             if replace {
-                self.store.retract_scope(&scope)
+                self.host.retract_scope(&scope)
             } else {
                 0
             }
@@ -208,7 +185,7 @@ impl Collector {
             } else {
                 self.lease_ms
             };
-            self.store.publish(
+            self.host.receive(
                 update(None, lease)
                     .set_activity(activity)
                     .set_extension(Signal {
@@ -217,28 +194,26 @@ impl Collector {
                     }),
             );
             for file in &edits {
-                self.store.publish(
+                self.host.receive(
                     update(Some(file.clone()), self.edit_window_ms).set_activity(Activity::Editing),
                 );
             }
         }
-        self.flush(
-            before,
-            now,
-            (phase != Phase::Ended).then(|| session.clone()),
-        );
+        self.flush(before, now);
         Ok(Receipt {
             session,
             phase,
             edits: edits.len(),
             removed,
-            sequence: self.store.last_sequence(),
+            sequence: self.host.server().last_sequence(),
         })
     }
 
     pub(crate) fn rows(&self, scope: Option<Workspace>, now: u64) -> Vec<Row> {
         let entries = self
-            .store
+            .host
+            .server()
+            .store()
             .entries_in_scope(&scope.map_or(WatchScope::All, WatchScope::Context));
         Self::materialize(entries, now)
     }
@@ -277,7 +252,8 @@ impl Collector {
                 );
             }
         }
-        for (key, files) in edits {
+        for (key, mut files) in edits {
+            files.sort_by(|a, b| a.file.cmp(&b.file));
             if let Some(row) = rows.get_mut(&key) {
                 row.recent_edits = files;
             }

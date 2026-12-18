@@ -94,8 +94,8 @@ observations for that actor. Changing workspaces also clears them.
 Success exits with code 0 and is silent by default. With `--json`, stdout
 carries the versioned success envelope. Its `data` contains `session`
 (local handles), `phase`, `edits` (accepted path count), `removed` (retracted
-entry count) and `sequence` (collector sequence). A refresh can leave the
-sequence unchanged.
+entry count) and `sequence` (collector sequence). A repeated observation advances the sequence so replicas can
+update their clocks. Consumers should compare phases before notifying users.
 
 On failure, `--json` writes the error envelope to stderr. Exit code 2
 indicates CLI usage errors. Exit code 1 indicates a rejected report or a

@@ -12,6 +12,7 @@ repository = "https://github.com/forest-rs/birdsong"
 blake3 = "1.8"
 clap = { features = ["derive", "env"], version = "4.5" }
 ruthere = "0.1.1"
+ruthere_wire = "0.1.1"
 serde = { features = ["derive"], version = "1" }
 serde_json = "1"
 tokio = { features = ["net", "rt-multi-thread", "sync", "time"], version = "1.45.1" }

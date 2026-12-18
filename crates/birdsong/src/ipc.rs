@@ -7,7 +7,9 @@ use crate::event::{Event, Workspace};
 use crate::identity::Identity;
 use crate::model::Batch;
 use crate::model::{Receipt, Row, Status};
+use crate::replication::{Mirror, Packet, Presence};
 use crate::{Error, Result};
+use ruthere_wire::v1::WireWatchRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -27,7 +29,7 @@ pub(crate) enum Request {
     Report(Event),
     Roster(Option<Workspace>),
     Status,
-    Subscribe(Option<Workspace>),
+    Watch(WireWatchRequest<Presence>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,7 +38,7 @@ pub(crate) enum Response {
     Roster(Vec<Row>),
     Status(Status),
     Failed(Error),
-    Update(Option<Batch>),
+    Update(Option<Packet>),
 }
 
 pub(crate) enum Client {
@@ -86,19 +88,25 @@ impl Client {
     }
 
     pub(crate) fn subscribe(&self, scope: Option<Workspace>) -> Result<Remote> {
-        match self {
+        let mut mirror = Mirror::default();
+        let scope = scope.map_or(ruthere::WatchScope::All, ruthere::WatchScope::Context);
+        let request = Request::Watch(mirror.begin(&scope));
+        let transport = match self {
             #[cfg(unix)]
-            Self::Local(home) => local::Remote::open(home, scope).map(Remote::Local),
+            Self::Local(home) => Transport::Local(local::Remote::open(home, request)?),
             #[cfg(feature = "lan")]
-            Self::Lan(peer) => peer
-                .open(Request::Subscribe(scope))
-                .map(Box::new)
-                .map(Remote::Lan),
-        }
+            Self::Lan(peer) => Transport::Lan(Box::new(peer.open(request)?)),
+        };
+        Ok(Remote { transport, mirror })
     }
 }
 
-pub(crate) enum Remote {
+pub(crate) struct Remote {
+    transport: Transport,
+    mirror: Mirror,
+}
+
+enum Transport {
     #[cfg(unix)]
     Local(local::Remote),
     #[cfg(feature = "lan")]
@@ -107,14 +115,18 @@ pub(crate) enum Remote {
 
 impl Remote {
     pub(crate) fn next(&mut self) -> Result<Option<Batch>> {
-        match self {
+        let packet = match &mut self.transport {
             #[cfg(unix)]
-            Self::Local(stream) => stream.next(),
+            Transport::Local(stream) => stream.next()?,
             #[cfg(feature = "lan")]
-            Self::Lan(stream) => match stream.receive()? {
-                Response::Update(batch) => Ok(batch),
-                _ => Err(Error::invalid("Expected a subscription update")),
+            Transport::Lan(stream) => match stream.receive()? {
+                Response::Update(batch) => batch,
+                _ => return Err(Error::invalid("Expected a subscription update")),
             },
+        };
+        match packet {
+            Some(packet) => self.mirror.apply(packet),
+            None => Ok(None),
         }
     }
 }

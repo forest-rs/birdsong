@@ -116,6 +116,7 @@ dependencies = [
  "blake3",
  "clap",
  "ruthere",
+ "ruthere_wire",
  "serde",
  "serde_json",
  "tokio",
@@ -950,6 +951,18 @@ name = "ruthere_core"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd128f46ab299a987a2fb3f93db139d91ec9f80669654ba55ee72c37ebebec58"
+
+[[package]]
+name = "ruthere_wire"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cfe5a0a39467efd014ff0d53e946c59d97204cecb69f2348874e4a8098a3d77"
+dependencies = [
+ "hashbrown",
+ "ruthere",
+ "ruthere_core",
+ "serde",
+]
 
 [[package]]
 name = "schannel"
