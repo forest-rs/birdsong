@@ -5,7 +5,6 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
@@ -149,12 +148,14 @@ impl Phase {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Signal {
     pub(crate) phase: Phase,
     pub(crate) files_enabled: bool,
 }
 
+#[cfg(unix)]
 impl ruthere::ExtensionFacet for Signal {
     type Kind = ();
     fn kind(&self) {}
@@ -183,14 +184,24 @@ pub(crate) fn workspace(identity: &Identity, cwd: &Path) -> Result<(Workspace, P
         .unwrap_or(&cwd);
     let name = root.file_name().unwrap_or_default().to_string_lossy();
     let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
+    let mut name = if name.is_empty() {
+        "workspace".to_owned()
+    } else {
+        name
+    };
+    if let Some(device) = &identity.1 {
+        name.truncate(
+            name.char_indices()
+                .nth(100 - device.len() - 3)
+                .map_or(name.len(), |(i, _)| i),
+        );
+        name.push_str(" @ ");
+        name.push_str(device);
+    }
     Ok((
         Workspace {
-            name: if name.is_empty() {
-                "workspace".into()
-            } else {
-                name
-            },
-            id: identity.handle(b"workspace", &[root.as_os_str().as_bytes()]),
+            name,
+            id: identity.handle(b"workspace", &[root.as_os_str().as_encoded_bytes()]),
         },
         root.to_owned(),
     ))
@@ -226,6 +237,10 @@ pub(crate) fn relative_file(cwd: &Path, root: &Path, path: &str) -> Option<Strin
     };
     full.extend(tail.into_iter().rev());
     let file = full.strip_prefix(root).ok()?.to_str()?;
+    #[cfg(windows)]
+    let normalized = file.replace('\\', "/");
+    #[cfg(windows)]
+    let file = normalized.as_str();
     valid_file(file).then(|| file.to_owned())
 }
 

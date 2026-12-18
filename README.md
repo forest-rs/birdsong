@@ -14,6 +14,10 @@ forest  62cd25f4
       shared  src/lib.rs  (3s ago)
 ```
 
+**Working across machines?** This branch adds an optional
+[WebTransport client and collector](docs/lan.md) for trusted devices,
+including a Windows client. The instructions below cover the local release.
+
 ## Install on macOS or Linux
 
 ### With Cargo

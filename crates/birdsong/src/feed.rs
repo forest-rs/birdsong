@@ -8,24 +8,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-use crate::collector::Row;
-use crate::event::{Session, Workspace};
+use crate::event::Workspace;
+use crate::model::Batch;
 use crate::{Code, Error, Result};
 
 const MAX_STREAMS: usize = 32;
 const QUEUE: usize = 32;
 const TICK: Duration = Duration::from_secs(1);
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Batch {
-    pub(crate) baseline: bool,
-    pub(crate) sequence: u64,
-    pub(crate) at_ms: u64,
-    pub(crate) rows: Vec<Row>,
-    pub(crate) removed: Vec<(Workspace, Session)>,
-}
 
 impl Batch {
     fn matches(&self, scope: &Workspace) -> bool {

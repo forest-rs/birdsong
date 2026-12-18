@@ -28,6 +28,14 @@ jobs:
       - run: cargo test --workspace --all-features --locked
       - run: ./scripts/demo.sh
 
+  windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --features lan
+      - run: cargo run --locked --features lan -- --help
+
   hygiene:
     runs-on: ubuntu-latest
     steps:

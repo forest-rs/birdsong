@@ -9,8 +9,8 @@ use std::io::{self, IsTerminal};
 use clap::builder::styling::{AnsiColor, Style};
 
 use crate::Code;
-use crate::collector::Status;
 use crate::event::Host;
+use crate::model::Status;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Color {

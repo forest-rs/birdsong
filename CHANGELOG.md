@@ -12,6 +12,11 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 ## [Unreleased]
 
+### Added
+
+- Connect paired machines to one collector with optional WebTransport.
+  Windows can run the network client. Unix sockets remain the default.
+
 ### Changed
 
 - Keep permission requests visible for an hour by default. Configure the

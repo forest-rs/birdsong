@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::collector::Row;
 use crate::event::{Phase, Session, Workspace};
-use crate::feed::Batch;
 use crate::ipc::Remote;
+use crate::model::Batch;
+use crate::model::Row;
 use crate::ui::Output;
 use crate::view::{Roster, View};
 use crate::{Result, emit, show};

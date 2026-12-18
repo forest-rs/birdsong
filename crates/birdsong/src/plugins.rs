@@ -369,8 +369,8 @@ pub(crate) fn uninstall(targets: Targets, output: Output) -> Result<()> {
     report(targets.host, Operation::Uninstall, None, output)
 }
 
-pub(crate) fn inspect(home: Option<&Path>, output: Output) -> Result<()> {
-    report(None, Operation::Inspect, home, output)
+pub(crate) fn inspect(client: Option<&ipc::Client>, output: Output) -> Result<()> {
+    report(None, Operation::Inspect, client, output)
 }
 
 // Hooks invoke birdsong by name, even when the operator used an absolute path.
@@ -390,18 +390,20 @@ fn on_path() -> bool {
 
 struct Doctor {
     on_path: bool,
-    collector: Result<crate::collector::Status>,
+    collector: Result<crate::model::Status>,
 }
 
-fn diagnose(home: &Path, checks: &mut [Check]) -> Doctor {
-    let collector = ipc::call(home, Request::Status).and_then(|response| match response {
-        Response::Status(status) => Ok(status),
-        _ => Err(Error::invalid("Expected collector status")),
-    });
+fn diagnose(client: &ipc::Client, checks: &mut [Check]) -> Doctor {
+    let collector = client
+        .call(Request::Status)
+        .and_then(|response| match response {
+            Response::Status(status) => Ok(status),
+            _ => Err(Error::invalid("Expected collector status")),
+        });
     // This second sample is optional. A failed roster read is not evidence
     // of zero sessions. A session can also appear in multiple workspaces.
     if collector.is_ok()
-        && let Ok(Response::Roster(rows)) = ipc::call(home, Request::Roster(None))
+        && let Ok(Response::Roster(rows)) = client.call(Request::Roster(None))
     {
         for check in checks {
             let sessions: std::collections::BTreeSet<_> = rows
@@ -490,7 +492,7 @@ fn render(title: &str, checks: &[Check], doctor: Option<&Doctor>, palette: Palet
 fn report(
     target: Option<Host>,
     operation: Operation<'_>,
-    home: Option<&Path>,
+    client: Option<&ipc::Client>,
     output: Output,
 ) -> Result<()> {
     let mut checks: Vec<_> = HOSTS
@@ -498,7 +500,7 @@ fn report(
         .filter(|&host| target.is_none_or(|t| host == t))
         .map(|host| check(host, &operation, output))
         .collect();
-    let doctor = home.map(|path| diagnose(path, &mut checks));
+    let doctor = client.map(|client| diagnose(client, &mut checks));
     let failed = checks.iter().any(|c| c.state == State::Unknown)
         || (!matches!(operation, Operation::Inspect)
             && checks.iter().all(|c| c.state == State::HostMissing))

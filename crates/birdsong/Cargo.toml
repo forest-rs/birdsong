@@ -12,12 +12,17 @@ categories = ["command-line-utilities", "development-tools"]
 # Workspace integration tests read the plugin packages outside this crate.
 exclude = ["tests/"]
 
+[features]
+lan = ["dep:tokio", "dep:wtransport"]
+
 [dependencies]
 blake3.workspace = true
 clap.workspace = true
 ruthere.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { optional = true, workspace = true }
+wtransport = { optional = true, workspace = true }
 
 [lints]
 workspace = true

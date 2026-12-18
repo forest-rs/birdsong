@@ -1,5 +1,8 @@
 # Birdsong CLI reference
 
+See [LAN setup](lan.md) for the optional network client and collector.
+The socket paths and local access model below describe the default build.
+
 ## Collector and display
 
 `serve --watch` accepts the same `--repo`, `--file`, `--interval`, `--count`

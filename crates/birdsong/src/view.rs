@@ -11,8 +11,8 @@ use clap::Args;
 use clap::builder::styling::{AnsiColor, Style};
 use serde::Serialize;
 
-use crate::collector::Row;
 use crate::event::{Harness, Phase, Session, Workspace, relative_file, workspace};
+use crate::model::Row;
 use crate::ui::Palette;
 use crate::{Error, Result};
 

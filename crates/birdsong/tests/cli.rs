@@ -44,7 +44,8 @@ impl Fixture {
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(CLI);
-        cmd.env("BIRDSONG_HOME", self.root.join("home"))
+        cmd.env_remove("BIRDSONG_REMOTE")
+            .env("BIRDSONG_HOME", self.root.join("home"))
             .current_dir(&self.root);
         cmd
     }
@@ -119,6 +120,7 @@ impl Fixture {
             .arg(hook["command"].as_str().unwrap())
             .env("PATH", Path::new(CLI).parent().unwrap())
             .env("BIRDSONG_HOME", self.root.join("home"))
+            .env_remove("BIRDSONG_REMOTE")
             .env("BIRDSONG_FILES", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -694,8 +696,11 @@ struct Live {
 
 impl Live {
     fn open(f: &Fixture, args: &[&str]) -> Self {
-        let mut child = f
-            .command()
+        Self::from_command(f.command(), args)
+    }
+
+    fn from_command(mut command: Command, args: &[&str]) -> Self {
+        let mut child = command
             .args(args)
             .args(["--json", "--color", "always"])
             .stdout(Stdio::piped())
@@ -882,4 +887,134 @@ fn pre_subscription_collectors_get_an_actionable_upgrade_diagnostic() {
             .contains("restart")
     );
     worker.join().unwrap();
+}
+
+#[cfg(feature = "lan")]
+mod lan {
+    use super::*;
+
+    struct Pair {
+        f: Fixture,
+        address: String,
+        pin: String,
+        client: PathBuf,
+    }
+
+    impl Pair {
+        fn start() -> Self {
+            let mut f = Fixture::new();
+            let server = f
+                .command()
+                .args(["serve", "--listen", "127.0.0.1:0"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            f.server = Some(server);
+            let stderr = f.server.as_mut().unwrap().stderr.take().unwrap();
+            let mut lines = BufReader::new(stderr).lines();
+            let line = lines.next().unwrap().unwrap();
+            let (address, pin) = line
+                .strip_prefix("WebTransport ")
+                .unwrap()
+                .split_once("  BIRDSONG_PIN=")
+                .unwrap();
+            assert!(
+                lines.next().unwrap().unwrap().contains("Listening"),
+                "local socket did not start"
+            );
+            let client = f.root.join("client");
+            fs::create_dir(&client).unwrap();
+            fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::copy(f.root.join("home/lan.key"), client.join("lan.key")).unwrap();
+            Self {
+                f,
+                address: address.into(),
+                pin: pin.into(),
+                client,
+            }
+        }
+
+        fn remote(&self, device: &str) -> Command {
+            let mut cmd = self.f.command();
+            cmd.env("BIRDSONG_HOME", &self.client)
+                .env("BIRDSONG_REMOTE", &self.address)
+                .env("BIRDSONG_PIN", &self.pin)
+                .env("BIRDSONG_DEVICE", device);
+            cmd
+        }
+
+        fn report(&self, device: &str, phase: &str) {
+            let mut child = self
+                .remote(device)
+                .args(["report", "pi"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(
+                child.stdin.take().unwrap(),
+                &json!({"version":1, "session_id":"same", "cwd":self.f.root, "phase":phase}),
+            )
+            .unwrap();
+            assert!(child.wait().unwrap().success(), "remote report failed");
+        }
+    }
+
+    #[test]
+    fn paired_clients_and_local_hooks_share_one_live_roster() {
+        let pair = Pair::start();
+        let live = Live::from_command(pair.remote("pc"), &["subscribe", "--events", "attention"]);
+        assert_eq!(live.next()["events"], json!([]));
+        pair.f.hook(CODEX, "PermissionRequest", json!({}));
+        assert_eq!(live.next()["events"][0]["phase"], "permission_requested");
+        pair.report("pc", "permission_requested");
+        let event = live.next();
+        assert!(
+            event["events"][0]["workspace"]["name"]
+                .as_str()
+                .unwrap()
+                .ends_with(" @ pc")
+        );
+        pair.report("other", "working");
+        let all = pair.f.query(&["who"]);
+        assert_eq!(all["sessions"].as_array().unwrap().len(), 3);
+        let result = pair
+            .remote("pc")
+            .args(["watch", "--repo", ".", "--count", "1", "--json"])
+            .output()
+            .unwrap();
+        let view: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(view["data"]["sessions"].as_array().unwrap().len(), 1);
+        assert!(
+            view["data"]["sessions"][0]["expires_in_ms"]
+                .as_u64()
+                .unwrap()
+                > 300_000
+        );
+        pair.report("pc", "ended");
+        assert!(live.next()["events"][0]["phase"].is_null());
+        assert_eq!(pair.f.query(&["status"])["sessions"], 2);
+        assert!(!pair.client.join("identity.key").exists());
+    }
+
+    #[test]
+    fn wrong_pin_or_key_cannot_query_the_collector() {
+        let pair = Pair::start();
+        let result = pair
+            .remote("pc")
+            .env("BIRDSONG_PIN", vec!["00"; 32].join(":"))
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        fs::write(pair.client.join("lan.key"), [7; 32]).unwrap();
+        let result = pair
+            .remote("pc")
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "verification_failed", "{error}");
+    }
 }
