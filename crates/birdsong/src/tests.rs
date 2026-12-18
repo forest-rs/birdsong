@@ -33,6 +33,20 @@ fn hook_allowlist_excludes_payload_and_paths_by_default() {
 }
 
 #[test]
+fn duplicate_edits_are_rejected_before_mutating_an_existing_session() {
+    let mut store = Collector::new(100, 30);
+    store
+        .apply(signal(Host::Claude, "SessionStart", true), 1)
+        .unwrap();
+    let mut update = signal(Host::Claude, "PostToolUse", true);
+    update.edits = vec!["a.rs".into(), "b.rs".into(), "a.rs".into()];
+    assert_eq!(store.apply(update, 5).unwrap_err().code, Code::InvalidInput);
+    assert_eq!(store.status(5).sequence, 1);
+    assert_eq!(store.next_expiry_ms(), Some(101));
+    assert_eq!(store.rows(None, 5)[0].phase, Phase::Ready);
+}
+
+#[test]
 fn edit_window_is_independent_of_sequenced_heartbeats() {
     let mut store = Collector::new(100, 30);
     let initial = store

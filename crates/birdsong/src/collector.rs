@@ -117,7 +117,9 @@ impl Collector {
             || workspace.name.chars().any(char::is_control)
             || (!files_enabled && !edits.is_empty())
             || edits.len() > MAX_FILES
-            || edits.iter().any(|file| !valid_file(file))
+            // Direct transport callers can bypass the CLI's deduplication.
+            // The list is bounded by MAX_FILES, so check it without allocating.
+            || edits.iter().enumerate().any(|(i, file)| !valid_file(file) || edits[..i].contains(file))
         {
             return Err(Error::invalid("Invalid presence metadata"));
         }
