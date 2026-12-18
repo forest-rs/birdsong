@@ -448,11 +448,19 @@ fn scoped_watches_skip_unrelated_traffic_then_refresh_without_a_gap() {
         other.workspace.id = "eeeeeeeeeeeeeeee".into();
         store.apply(other, n).unwrap();
     }
+    // Same scope and scan position, but this subscriber's baseline already
+    // covers the unrelated changes. Each needs its own delivery range.
+    let mut late = store.subscribe(Some(event().workspace), 69).unwrap();
+    let late_baseline = late.next().unwrap().unwrap();
+    assert!(late_baseline.sequence > baseline.sequence);
     let changed = store.apply(event(), 70).unwrap();
     let delta = feed.next().unwrap().unwrap();
     assert_eq!(delta.sequence, changed.sequence);
     assert_eq!(delta.rows[0].age_ms, 0);
     assert_eq!(delta.rows[0].expires_in_ms, 3_600_000);
+    let late_delta = late.next().unwrap().unwrap();
+    assert_eq!(late_delta.sequence, changed.sequence);
+    assert_eq!(late_delta.rows[0].age_ms, 0);
 }
 
 #[test]

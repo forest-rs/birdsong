@@ -52,9 +52,8 @@ impl Collector {
     }
 
     pub(crate) fn maintenance(&mut self, now: u64) {
-        let before = self.host.server().last_sequence();
         if self.host.expire(Timestamp::new(now)) > 0 {
-            self.flush(before, now);
+            self.flush(now);
         }
     }
 
@@ -75,8 +74,8 @@ impl Collector {
         self.feed.register(&self.host, request, now)
     }
 
-    fn flush(&mut self, before: u64, now: u64) {
-        self.feed.publish(&self.host, before, now);
+    fn flush(&mut self, now: u64) {
+        self.feed.publish(&self.host, now);
         self.host.discard_changes();
     }
 
@@ -123,7 +122,6 @@ impl Collector {
             return Err(Error::invalid("Invalid presence metadata"));
         }
 
-        let before = self.host.server().last_sequence();
         let scope = WatchScope::Subject(session.clone());
         let removed = if phase == Phase::Ended && session.agent.is_none() {
             // A parent and its children may have moved to different checkouts.
@@ -199,7 +197,7 @@ impl Collector {
                 );
             }
         }
-        self.flush(before, now);
+        self.flush(now);
         Ok(Receipt {
             session,
             phase,

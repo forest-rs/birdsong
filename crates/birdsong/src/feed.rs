@@ -4,19 +4,19 @@
 //! Bounded subscriptions. Only the collector captures baselines, publishes
 //! complete transactions and trims history. Network I/O runs elsewhere.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::event::Workspace;
 use crate::model::Batch;
-use crate::replication::{Mirror, Packet, Presence};
+use crate::replication::{Mirror, Packet, Presence, Scope};
 use crate::{Code, Error, Result};
 use ruthere::{Visibility, WatchScope, by_visibility_label};
 use ruthere_wire::{
     v1::{WireWatchEvent, WireWatchRequest, WireWatchScope},
-    watch::WatchHost,
+    watch::{WatchDeliveryCursor, WatchHost},
 };
 
 const MAX_STREAMS: usize = 32;
@@ -30,8 +30,8 @@ fn member(label: &Visibility<()>) -> bool {
 }
 
 struct Listener {
-    delivered: u64,
-    scope: Option<Workspace>,
+    cursor: WatchDeliveryCursor,
+    scope: Scope,
     live: Weak<()>,
     updates: Option<SyncSender<Arc<Packet>>>,
 }
@@ -72,11 +72,14 @@ impl Feed {
         let event = host
             .handle_request(&request, &(), &by_visibility_label(member))
             .map_err(|_| Error::invalid("Cannot build watch baseline"))?;
+        let WireWatchEvent::Baseline(baseline) = &event else {
+            return Err(Error::invalid("Expected a watch baseline"));
+        };
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let live = Arc::new(());
         self.0.push(Listener {
-            delivered: host.server().last_sequence(),
-            scope: scope.clone(),
+            cursor: WatchDeliveryCursor::new(baseline.generation, baseline.position),
+            scope: scope.clone().map_or(WatchScope::All, WatchScope::Context),
             live: Arc::downgrade(&live),
             updates: Some(tx),
         });
@@ -89,61 +92,45 @@ impl Feed {
         })
     }
 
-    pub(crate) fn publish(&mut self, host: &WatchHost<Presence>, before: u64, now: u64) {
+    pub(crate) fn publish(&mut self, host: &WatchHost<Presence>, now: u64) {
         self.prune();
-        if self.0.is_empty() {
-            return;
-        }
-        // Only a touched workspace can have a visible change. Unrelated
-        // reports must never consume a scoped reader's queue.
-        let store = host.server().store();
-        let touched: BTreeSet<_> = store
-            .iter_changes_since(before)
-            .expect("history is trimmed only after fan-out")
-            .map(|change| &change.address().context)
-            .collect();
-        let tail = store.last_sequence();
-        let mut batches = BTreeMap::new();
+        // Readers at the same position and scope can share a single poll.
+        // A filtered poll advances the scan without occupying a queue slot.
+        let mut batches = HashMap::new();
         for listener in &mut self.0 {
             let Some(tx) = &listener.updates else {
                 continue;
             };
-            if listener
-                .scope
-                .as_ref()
-                .is_some_and(|w| !touched.contains(w))
-            {
-                continue;
-            }
-            let delivered = listener.delivered;
-            let packet = batches
-                .entry((&listener.scope, delivered))
+            let delivery = batches
+                .entry((&listener.scope, listener.cursor))
                 .or_insert_with(|| {
-                    let scope = listener
-                        .scope
-                        .clone()
-                        .map_or(WatchScope::All, WatchScope::Context);
-                    let mut from = host.position_for(&(), &scope);
-                    from.sequence = before;
-                    let mut event = host
-                        .poll(1, &scope, &(), &by_visibility_label(member), from)
+                    let mut next = listener.cursor;
+                    let event = host
+                        .poll_changed(
+                            &mut next,
+                            &listener.scope,
+                            &(),
+                            &by_visibility_label(member),
+                        )
                         .ok()?;
-                    let WireWatchEvent::Delta(delta) = &mut event else {
-                        return None;
-                    };
-                    // Deliver one atomic transaction. Scopes skipped since the
-                    // last delivery provably had no changes for this listener.
-                    if delta.to.sequence != tail {
+                    // Each Birdsong report must fit in one atomic delivery.
+                    // On a gap or partial batch, close and require a new baseline.
+                    if next.scanned_position().sequence != host.server().last_sequence()
+                        || matches!(event, Some(WireWatchEvent::ResyncRequired { .. }))
+                    {
                         return None;
                     }
-                    delta.from.sequence = delivered;
-                    Some(Arc::new(Packet { event, at_ms: now }))
+                    Some((
+                        next,
+                        event.map(|event| Arc::new(Packet { event, at_ms: now })),
+                    ))
                 });
-            if packet
-                .as_ref()
-                .is_some_and(|p| tx.try_send(Arc::clone(p)).is_ok())
+            if let Some((next, packet)) = delivery
+                && packet
+                    .as_ref()
+                    .is_none_or(|packet| tx.try_send(Arc::clone(packet)).is_ok())
             {
-                listener.delivered = tail;
+                listener.cursor = *next;
             } else {
                 listener.updates = None;
             }
