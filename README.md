@@ -101,6 +101,25 @@ Use `watch` for a live roster or `subscribe` for a stream of changes.
 A subscription starts with the current state, then reports matching
 transitions as they happen. [See the event format](docs/cli.md#subscribe-to-changes).
 
+## Put presence in an existing app
+
+Keep your existing scheduler, login and task history. Birdsong can supply
+the live part of a dashboard, such as how many agents need attention.
+From this checkout with Go installed, run
+
+```sh
+birdsong subscribe --events attention --json | go run examples/go-attention/main.go
+```
+
+The [Go example](examples/go-attention/main.go) uses only the standard library.
+It replaces its counts on each baseline and applies each batch together.
+When the stream ends, discard the counts and reconnect for a fresh baseline.
+Clearing a request doesn't establish that anyone approved it.
+
+Rust applications that already have their own transport can embed
+[ruthere](https://github.com/forest-rs/ruthere) directly for leases, visibility
+and replication. Birdsong adds the coding-agent hooks, collector and CLI.
+
 The collector keeps observations in memory. Prompts, transcripts, command
 bodies and tool output stay out of the roster. Other processes running as
 your user can read and publish activity.
@@ -118,7 +137,7 @@ and run `birdsong install --all` from the checkout to use it as the
 marketplace. Keep that checkout available while it is registered.
 
 - [Rust workspace](https://github.com/forest-rs/birdsong/tree/main/crates/birdsong) contains one CLI binary. `event` adapts host
-  JSON, `collector` owns state, `ipc` handles the local socket and `view`
+  JSON, `collector` owns state, `ipc` handles both transports and `view`
   produces terminal and machine-readable results. The `plugins` module
   delegates installation and inspection to the two host CLIs.
 - [Codex](plugins/codex/birdsong) and [Claude Code](plugins/claude/birdsong)
