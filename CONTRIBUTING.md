@@ -1,7 +1,7 @@
 # Contributing to Birdsong
 
 Use Rust 1.89 or newer on macOS or Linux. Keep the workspace lockfile
-committed. The application uses the released `ruthere` crate from crates.io.
+committed.
 
 ## Local checks
 

@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ruthere::{
-    Activity, Expiry, InMemoryStore, PresenceAddress, PresenceEntryKey, PresenceSnapshot,
-    PresenceUpdate, Schema, StoreChangeKind, Timestamp, Visibility, WatchScope,
+    Activity, EntryView, Expiry, InMemoryStore, PresenceAddress, PresenceUpdate, Schema, Timestamp,
+    Visibility, WatchScope,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,41 +110,39 @@ impl Collector {
     fn flush(&mut self, before: u64, now: u64, refresh: Option<Session>) {
         let sequence = self.store.last_sequence();
         if self.feed.active() {
-            let mut subjects: BTreeSet<_> = refresh.into_iter().collect();
+            let mut subjects: BTreeSet<_> = refresh.iter().collect();
             let mut removed = BTreeSet::new();
             let changes = self
                 .store
-                .changes_since(before)
+                .iter_changes_since(before)
                 .expect("only compact after fan-out");
             for change in changes {
-                let address = match change.kind {
-                    StoreChangeKind::Published(update) => update.address,
-                    StoreChangeKind::Revealed(snapshot) => snapshot.address,
-                    StoreChangeKind::Expired(e) => e.key.address,
-                    StoreChangeKind::Retracted(e) => e.key.address,
-                    StoreChangeKind::Hidden(e) => e.key.address,
-                };
-                subjects.insert(address.subject.clone());
-                removed.insert((address.context, address.subject));
+                let address = change.address();
+                subjects.insert(&address.subject);
+                removed.insert((&address.context, &address.subject));
             }
             if !subjects.is_empty() {
-                let snapshots = subjects
-                    .iter()
-                    .flat_map(|s| self.store.snapshots_for_subject(s));
-                let rows = self.materialize(snapshots, now);
+                let entries = subjects.iter().flat_map(|s| {
+                    self.store
+                        .entries_in_scope(&WatchScope::Subject((*s).clone()))
+                });
+                let rows = Self::materialize(entries, now);
                 for row in &rows {
-                    removed.remove(&(row.workspace.clone(), row.session.clone()));
+                    removed.remove(&(&row.workspace, &row.session));
                 }
                 self.feed.publish(Batch {
                     baseline: false,
                     sequence,
                     at_ms: now,
+                    removed: removed
+                        .into_iter()
+                        .map(|(w, s)| (w.clone(), s.clone()))
+                        .collect(),
                     rows,
-                    removed: removed.into_iter().collect(),
                 });
             }
         }
-        self.store.compact_changes_through(sequence);
+        self.store.discard_changes();
     }
 
     pub(crate) fn next_expiry_ms(&self) -> Option<u64> {
@@ -190,49 +188,47 @@ impl Collector {
             return Err(Error::invalid("Invalid presence metadata"));
         }
 
-        // A host can change cwd during a session. Keep one workspace per actor.
-        let previous = if phase == Phase::Ended && session.agent.is_none() {
-            self.store
-                .snapshots_in_scope(&WatchScope::All)
-                .into_iter()
-                .filter(|s| {
-                    s.address.subject.host == session.host && s.address.subject.id == session.id
-                })
-                .collect()
+        let before = self.store.last_sequence();
+        let scope = WatchScope::Subject(session.clone());
+        let removed = if phase == Phase::Ended && session.agent.is_none() {
+            // A parent and its children may have moved to different checkouts.
+            self.store.retract_where(|key| {
+                let actor = &key.address.subject;
+                actor.host == session.host && actor.id == session.id
+            })
+        } else if phase == Phase::Ended {
+            self.store.retract_scope(&scope)
         } else {
-            self.store.snapshots_for_subject(&session)
-        };
-        let remove = phase == Phase::Ended
-            || previous.iter().any(|s| {
-                s.address.context != workspace || (!files_enabled && s.address.resource.is_some())
-            });
-        let removed = if remove { previous.len() } else { 0 };
-        if phase != Phase::Ended {
-            let extra = 1 + edits.len()
-                - previous
-                    .iter()
-                    .filter(|s| {
-                        !remove
-                            && s.address
-                                .resource
-                                .as_ref()
-                                .is_none_or(|f| edits.contains(f))
-                    })
-                    .count();
-            if self.store.len() - removed + extra > MAX_ENTRIES {
+            // One workspace per actor. Count entries that will survive before
+            // mutating anything, including when switching off file sharing.
+            let mut replace = false;
+            let mut retained_files = 0;
+            for entry in self.store.entries_in_scope(&scope) {
+                let address = entry.address();
+                if address.context != workspace || (!files_enabled && address.resource.is_some()) {
+                    replace = true;
+                    break;
+                }
+                if let Some(file) = &address.resource
+                    && !edits.contains(file)
+                {
+                    retained_files += 1;
+                }
+            }
+            let others = self.store.len() - self.store.len_in_scope(&scope);
+            let retained = if replace { 0 } else { retained_files };
+            if others + 1 + retained + edits.len() > MAX_ENTRIES {
                 return Err(Error::new(
                     Code::Capacity,
                     "Presence capacity reached. Wait for leases to expire.",
                 ));
             }
-        }
-        let before = self.store.last_sequence();
-        if remove {
-            for old in previous {
-                self.store
-                    .retract(&PresenceEntryKey::new(old.address, old.origin));
+            if replace {
+                self.store.retract_scope(&scope)
+            } else {
+                0
             }
-        }
+        };
         if phase != Phase::Ended {
             let update = |resource, duration| {
                 PresenceUpdate::<Presence>::new(
@@ -283,37 +279,37 @@ impl Collector {
     }
 
     pub(crate) fn rows(&self, scope: Option<Workspace>, now: u64) -> Vec<Row> {
-        let snapshots = self
+        let entries = self
             .store
-            .snapshots_in_scope(&scope.map_or(WatchScope::All, WatchScope::Context));
-        self.materialize(snapshots, now)
+            .entries_in_scope(&scope.map_or(WatchScope::All, WatchScope::Context));
+        Self::materialize(entries, now)
     }
 
-    fn materialize(
-        &self,
-        snapshots: impl IntoIterator<Item = PresenceSnapshot<Presence>>,
+    fn materialize<'a>(
+        entries: impl IntoIterator<Item = EntryView<'a, Presence>>,
         now: u64,
     ) -> Vec<Row> {
         let mut edits: BTreeMap<_, Vec<Edit>> = BTreeMap::new();
         let mut rows: BTreeMap<_, Row> = BTreeMap::new();
-        for state in snapshots {
-            let age_ms = now.saturating_sub(state.observed_at.get());
-            let key = (state.address.context.clone(), state.address.subject.clone());
-            if let Some(file) = state.address.resource {
-                edits.entry(key).or_default().push(Edit { file, age_ms });
+        for state in entries {
+            let address = state.address();
+            let age_ms = now.saturating_sub(state.observed_at().get());
+            let key = (&address.context, &address.subject);
+            if let Some(file) = &address.resource {
+                edits.entry(key).or_default().push(Edit {
+                    file: file.clone(),
+                    age_ms,
+                });
             } else {
-                let signal = *state
-                    .extension_facets()
-                    .next()
-                    .expect("session has a phase");
-                let Expiry::At(deadline) = state.expiry else {
+                let signal = *state.extension_facet(&()).expect("session has a phase");
+                let Expiry::At(deadline) = state.expiry() else {
                     unreachable!("all Birdsong observations have finite leases")
                 };
                 rows.insert(
                     key,
                     Row {
-                        session: state.address.subject,
-                        workspace: state.address.context,
+                        session: address.subject.clone(),
+                        workspace: address.context.clone(),
                         phase: signal.phase,
                         files_enabled: signal.files_enabled,
                         age_ms,

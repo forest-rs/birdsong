@@ -160,7 +160,7 @@ socket or sandbox access. To check a hook directly, pipe one host event to
 
 ## What the signals mean
 
-The collector uses the published [ruthere](https://crates.io/crates/ruthere)
+The collector uses the [ruthere](https://crates.io/crates/ruthere)
 store. A session is the subject, the checkout is the context, the host is
 the origin and recent edits have separate file resources. The collector
 timestamps signals on arrival and expires them using its monotonic clock.

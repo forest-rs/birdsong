@@ -236,9 +236,9 @@ dependencies = [
 
 [[package]]
 name = "ruthere"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59903938cd97fcbcef8e998d51165957693126f8ab2c385b1bfda0ecac58d59b"
+checksum = "1b228c6e466e08090107f690a4be69ae1d9d56fa879410e445a7ec0c50537ab7"
 dependencies = [
  "hashbrown",
  "ruthere_core",
@@ -246,9 +246,9 @@ dependencies = [
 
 [[package]]
 name = "ruthere_core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf859fc91ed6250de333ca4ff8dce8fbcd85751fac28574e89848bf63fb9cfb"
+checksum = "fd128f46ab299a987a2fb3f93db139d91ec9f80669654ba55ee72c37ebebec58"
 
 [[package]]
 name = "serde"
