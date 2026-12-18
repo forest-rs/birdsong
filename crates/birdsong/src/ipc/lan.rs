@@ -78,7 +78,7 @@ async fn read_frame(rx: &mut RecvStream, limit: u64) -> Result<Vec<u8>> {
 }
 
 pub(crate) struct Peer {
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
     pin: Sha256Digest,
     key: [u8; 32],
     device: String,
@@ -86,9 +86,6 @@ pub(crate) struct Peer {
 
 impl Peer {
     pub(super) fn new(home: &Path, address: &str) -> Result<Self> {
-        let address = address
-            .parse()
-            .map_err(|_| Error::invalid("Use IP:PORT for --remote"))?;
         let pin = std::env::var("BIRDSONG_PIN")
             .unwrap_or_default()
             .parse()
@@ -113,7 +110,7 @@ impl Peer {
             )
         })?;
         Ok(Self {
-            address,
+            addresses: crate::discovery::resolve(address)?,
             pin,
             key,
             device,
@@ -124,6 +121,40 @@ impl Peer {
         Identity::for_device(&self.key, &self.device)
     }
 
+    async fn dial(
+        &self,
+        address: SocketAddr,
+    ) -> Result<(Endpoint<endpoint_side::Client>, Connection)> {
+        let bind = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let config = ClientConfig::builder()
+            .with_bind_address(bind.parse().expect("static bind address"))
+            .with_server_certificate_hashes([self.pin.clone()])
+            .build();
+        let endpoint = Endpoint::client(config).map_err(unavailable)?;
+        endpoint
+            .connect(format!("https://{}", address))
+            .await
+            .map(|connection| (endpoint, connection))
+            .map_err(unavailable)
+    }
+
+    async fn connect(&self) -> Result<(Endpoint<endpoint_side::Client>, Connection)> {
+        let mut remaining = self.addresses.iter().take(8).peekable();
+        while let Some(&address) = remaining.next() {
+            if remaining.peek().is_none() {
+                return self.dial(address).await;
+            }
+            if let Ok(Ok(pair)) = timeout(Duration::from_millis(175), self.dial(address)).await {
+                return Ok(pair);
+            }
+        }
+        Err(unavailable("no addresses"))
+    }
+
     pub(super) fn open(&self, request: Request) -> Result<Stream> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
@@ -131,20 +162,8 @@ impl Peer {
             .build()?;
         let (endpoint, connection, send, recv) = runtime.block_on(async {
             timeout(SETUP, async {
-                let bind = if self.address.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                };
-                let config = ClientConfig::builder()
-                    .with_bind_address(bind.parse().expect("static bind address"))
-                    .with_server_certificate_hashes([self.pin.clone()])
-                    .build();
-                let endpoint = Endpoint::client(config).map_err(unavailable)?;
-                let connection = endpoint
-                    .connect(format!("https://{}", self.address))
-                    .await
-                    .map_err(unavailable)?;
+                // Try address alternatives only before sending a request.
+                let (endpoint, connection) = self.connect().await?;
                 let (mut send, recv) = connection
                     .open_bi()
                     .await

@@ -21,9 +21,9 @@ use crate::{Code, Error, Result};
 
 pub(in crate::ipc) fn start(
     socket: &Path,
-    bind: SocketAddr,
+    (bind, name): (SocketAddr, Option<String>),
     tx: SyncSender<Work>,
-) -> Result<Runtime> {
+) -> Result<(Runtime, Option<crate::discovery::Advertisement>)> {
     let home = socket.parent().expect("collector socket has a parent");
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
@@ -40,6 +40,10 @@ pub(in crate::ipc) fn start(
     let endpoint = wtransport::Endpoint::server(config)?;
     let address = endpoint.local_addr()?;
     let token = bearer(&Identity::initialize_key(home, KEY)?);
+    let announcement = name
+        .as_deref()
+        .map(|name| crate::discovery::Advertisement::start(name, address))
+        .transpose()?;
     // Leave room for short requests even with all 32 subscriptions active.
     let slots = Arc::new(Semaphore::new(48));
     runtime.spawn(async move {
@@ -57,7 +61,7 @@ pub(in crate::ipc) fn start(
     });
     eprintln!("WebTransport {address}  BIRDSONG_PIN={pin}");
     drop(_guard);
-    Ok(runtime)
+    Ok((runtime, announcement))
 }
 
 async fn serve(incoming: IncomingSession, tx: SyncSender<Work>, token: blake3::Hash) -> Result<()> {

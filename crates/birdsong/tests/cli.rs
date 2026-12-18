@@ -904,10 +904,15 @@ mod lan {
 
     impl Pair {
         fn start() -> Self {
+            Self::serve(&[])
+        }
+
+        fn serve(extra: &[&str]) -> Self {
             let mut f = Fixture::new();
             let server = f
                 .command()
                 .args(["serve", "--listen", "127.0.0.1:0"])
+                .args(extra)
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -996,6 +1001,39 @@ mod lan {
         assert!(live.next()["events"][0]["phase"].is_null());
         assert_eq!(pair.f.query(&["status"])["sessions"], 2);
         assert!(!pair.client.join("identity.key").exists());
+    }
+
+    #[test]
+    #[ignore = "requires multicast on loopback"]
+    fn discovered_service_has_the_same_pinned_watch_as_an_explicit_address() {
+        let name = format!("bs-test-{}", std::process::id());
+        let pair = Pair::serve(&["--advertise", &name]);
+        let found = pair.f.query(&["discover", "--timeout-ms", "2500"]);
+        assert_eq!(found[&name], json!([pair.address]));
+        pair.f.hook(CODEX, "PermissionRequest", json!({}));
+        let read = |remote: &str| {
+            let result = pair
+                .remote("pc")
+                .env("BIRDSONG_REMOTE", remote)
+                .args([
+                    "subscribe",
+                    "--events",
+                    "attention",
+                    "--count",
+                    "1",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        };
+        let baseline = read(&format!("@{name}"));
+        assert_eq!(
+            baseline["data"]["events"][0]["phase"],
+            "permission_requested"
+        );
+        assert_eq!(baseline, read(&pair.address));
     }
 
     #[test]

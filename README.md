@@ -16,7 +16,8 @@ forest  62cd25f4
 
 **Working across machines?** This branch adds an optional
 [WebTransport client and collector](docs/lan.md) for trusted devices,
-including a Windows client. The instructions below cover the local release.
+including a Windows client and opt-in mDNS discovery. The instructions
+below cover the local release.
 
 ## Install on macOS or Linux
 

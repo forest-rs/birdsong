@@ -13,11 +13,12 @@ categories = ["command-line-utilities", "development-tools"]
 exclude = ["tests/"]
 
 [features]
-lan = ["dep:tokio", "dep:wtransport"]
+lan = ["dep:mdns-sd", "dep:tokio", "dep:wtransport"]
 
 [dependencies]
 blake3.workspace = true
 clap.workspace = true
+mdns-sd = { optional = true, workspace = true }
 ruthere.workspace = true
 ruthere_wire.workspace = true
 serde.workspace = true

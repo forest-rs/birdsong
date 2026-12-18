@@ -347,7 +347,7 @@ pub(crate) fn prepare(home: &Path) -> Result<BoundHome> {
 pub(crate) fn serve(
     home: BoundHome,
     mut store: Collector,
-    #[cfg(feature = "lan")] listen_addr: Option<std::net::SocketAddr>,
+    #[cfg(feature = "lan")] listen_addr: Option<(std::net::SocketAddr, Option<String>)>,
     ready: impl FnOnce(&Path),
     watch: Option<(
         Option<Workspace>,

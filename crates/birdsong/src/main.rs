@@ -8,6 +8,8 @@ compile_error!("Birdsong on Windows requires --features lan and a remote collect
 
 #[cfg(unix)]
 mod collector;
+#[cfg(feature = "lan")]
+mod discovery;
 mod error;
 mod event;
 #[cfg(unix)]
@@ -49,7 +51,7 @@ struct Cli {
     /// Private collector directory. Defaults to ~/.birdsong.
     #[arg(long, global = true, env = "BIRDSONG_HOME", value_name = "DIR")]
     home: Option<PathBuf>,
-    /// Pinned WebTransport collector IP:PORT (requires the lan feature).
+    /// Pinned WebTransport collector IP:PORT or @NAME (requires the lan feature).
     #[arg(long, global = true, env = "BIRDSONG_REMOTE")]
     remote: Option<String>,
     #[command(subcommand)]
@@ -73,6 +75,13 @@ enum Command {
     Plugins(plugins::Plugins),
     /// Diagnose collector connectivity and host plugin setup.
     Doctor,
+    /// List unverified Birdsong collectors announced on the LAN.
+    #[cfg(feature = "lan")]
+    Discover {
+        /// Time to listen for announcements.
+        #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u64).range(1..=30000))]
+        timeout_ms: u64,
+    },
     /// Run the foreground collector, optionally with a live roster.
     #[cfg(unix)]
     Serve {
@@ -80,6 +89,10 @@ enum Command {
         #[cfg(feature = "lan")]
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
+        /// Announce the WebTransport listener via mDNS under this name.
+        #[cfg(feature = "lan")]
+        #[arg(long, requires = "listen")]
+        advertise: Option<String>,
         /// Expire a session after this many seconds without a signal.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
         lease_secs: u64,
@@ -202,11 +215,15 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Uninstall(targets) => return plugins::uninstall(targets, output),
         Command::Plugins(plugins::Plugins::List) => return plugins::inspect(None, output),
+        #[cfg(feature = "lan")]
+        Command::Discover { timeout_ms } => return discovery::list(timeout_ms, output.json),
         Command::Doctor => return plugins::inspect(Some(&client()?), output),
         #[cfg(unix)]
         Command::Serve {
             #[cfg(feature = "lan")]
             listen,
+            #[cfg(feature = "lan")]
+            advertise,
             lease_secs,
             approval_secs,
             edit_secs,
@@ -247,7 +264,7 @@ fn run(cli: Cli) -> Result<()> {
                 Collector::with_epoch(lease_secs * 1000, edit_secs * 1000, epoch)
                     .with_approval_lease(approval_secs * 1000),
                 #[cfg(feature = "lan")]
-                listen,
+                listen.map(|bind| (bind, advertise)),
                 |socket| {
                     let palette = output.palette(io::stderr());
                     let title = palette.title("Collector");

@@ -50,6 +50,34 @@ matches a checkout on the reporting machine. Run `who` without filters to see
 all devices. File reporting remains opt-in. The CLI also accepts `--remote`
 for a single invocation. Unset `BIRDSONG_REMOTE` to go back to local use.
 
+## Find the collector by name
+
+To opt into multicast DNS, start the collector with a short, non-sensitive
+name. Choose one unique on the LAN. Use ASCII letters, digits and internal
+hyphens, up to 32 characters.
+
+```sh
+birdsong serve --listen 192.168.1.20:4433 --advertise studio
+```
+
+On another machine on the same network, keep the pairing key, pin and
+device settings above. You can list candidates before pairing.
+
+```sh
+birdsong discover
+birdsong discover --timeout-ms 3000 --json
+birdsong --remote '@studio' watch
+```
+
+You can also set `BIRDSONG_REMOTE` to `@studio`. Each command does a fresh
+lookup, allowing up to 1.5 seconds for a repeated query. If your
+network blocks multicast or discovery is slow, use the explicit address.
+
+Anyone on the network can see or announce a service. Birdsong advertises
+`_birdsong._udp.local.` with the chosen name, address, port and two TXT
+fields (`v=1`, `transport=webtransport`). Discovery supplies no keys or pins.
+The JSON result maps unverified names to candidate addresses.
+
 ## Trust and lifetime
 
 Use this for your own trusted machines. Anyone with the pairing key can
