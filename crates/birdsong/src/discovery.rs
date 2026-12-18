@@ -3,7 +3,7 @@
 
 //! Optional endpoint hints. Pairing material always comes from the client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -119,71 +119,154 @@ fn endpoints(port: u16, addresses: impl Iterator<Item = IpAddr>) -> Vec<SocketAd
     result
 }
 
-fn browse(wait: Duration, wanted: Option<&str>) -> Result<BTreeMap<String, Vec<SocketAddr>>> {
+struct Browser {
+    daemon: ServiceDaemon,
+    events: mdns_sd::Receiver<ServiceEvent>,
+}
+
+impl Browser {
+    fn start() -> Result<Self> {
+        let daemon = ServiceDaemon::new().map_err(unavailable)?;
+        let events = daemon.browse(SERVICE).map_err(unavailable)?;
+        Ok(Self { daemon, events })
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.daemon.stop_browse(SERVICE);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+fn candidates(event: ServiceEvent) -> Option<(String, Vec<SocketAddr>)> {
+    match event {
+        ServiceEvent::ServiceResolved(info) => {
+            let key = label(info.get_fullname())?;
+            if !TXT
+                .iter()
+                .all(|(k, v)| info.get_property_val_str(k) == Some(*v))
+            {
+                return None;
+            }
+            let addrs = endpoints(
+                info.get_port(),
+                info.get_addresses()
+                    .iter()
+                    .map(mdns_sd::ScopedIp::to_ip_addr),
+            );
+            Some((key, addrs))
+        }
+        ServiceEvent::ServiceRemoved(_, full) => Some((label(&full)?, Vec::new())),
+        _ => None,
+    }
+}
+
+fn browse(wait: Duration) -> Result<BTreeMap<String, Vec<SocketAddr>>> {
     let mut result = BTreeMap::new();
-    let daemon = ServiceDaemon::new().map_err(unavailable)?;
-    let events = daemon.browse(SERVICE).map_err(unavailable)?;
+    let browser = Browser::start()?;
     let deadline = Instant::now() + wait;
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        match events.recv_timeout(remaining) {
-            Ok(ServiceEvent::ServiceResolved(info)) => {
-                let Some(key) = label(info.get_fullname()) else {
-                    continue;
-                };
-                if wanted.is_some_and(|w| w != key)
-                    || !TXT
-                        .iter()
-                        .all(|(k, v)| info.get_property_val_str(k) == Some(*v))
-                {
-                    continue;
+        let Ok(event) = browser.events.recv_timeout(remaining) else {
+            break;
+        };
+        if let Some((key, addrs)) = candidates(event) {
+            if addrs.is_empty() {
+                result.remove(&key);
+            } else {
+                result.insert(key, addrs);
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) enum Target {
+    Address(SocketAddr),
+    Service(String),
+}
+
+impl Target {
+    pub(crate) fn parse(remote: &str) -> Result<Self> {
+        if let Some(instance) = remote.strip_prefix('@') {
+            return name(instance).map(Self::Service);
+        }
+        remote
+            .parse()
+            .map(Self::Address)
+            .map_err(|_| Error::invalid("Use IP:PORT or @NAME for --remote"))
+    }
+
+    pub(crate) async fn connect<T, F>(&self, dial: impl Fn(SocketAddr) -> F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let wanted = match self {
+            Self::Address(addr) => return dial(*addr).await,
+            Self::Service(wanted) => wanted,
+        };
+        let browser = Browser::start()?;
+        race(
+            async || {
+                let event = browser.events.recv_async().await.map_err(|_| {
+                    Error::new(
+                        Code::Unavailable,
+                        "Discovery stopped. Use an explicit IP:PORT.",
+                    )
+                })?;
+                Ok(candidates(event)
+                    .filter(|(key, _)| key == wanted)
+                    .map(|(_, addrs)| addrs)
+                    .unwrap_or_default())
+            },
+            dial,
+        )
+        .await
+    }
+}
+
+// The caller bounds discovery and all handshakes with one setup deadline.
+// Only establish pinned connections here. Dropping the set cancels all other
+// attempts before the caller sends the pairing token and the request.
+async fn race<T, F>(
+    mut next: impl AsyncFnMut() -> Result<Vec<SocketAddr>>,
+    mut dial: impl FnMut(SocketAddr) -> F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    const MAX_CANDIDATES: usize = 8;
+    let mut seen = BTreeSet::new();
+    let mut attempts = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            result = attempts.join_next(), if !attempts.is_empty() => {
+                if let Some(Ok(Ok(connection))) = result {
+                    return Ok(connection);
                 }
-                let addrs = endpoints(
-                    info.get_port(),
-                    info.get_addresses()
-                        .iter()
-                        .map(mdns_sd::ScopedIp::to_ip_addr),
-                );
-                if !addrs.is_empty() {
-                    result.insert(key, addrs);
-                    if wanted.is_some() {
+            }
+            addresses = next(), if seen.len() < MAX_CANDIDATES => {
+                for addr in addresses? {
+                    if seen.insert(addr) {
+                        attempts.spawn(dial(addr));
+                    }
+                    if seen.len() == MAX_CANDIDATES {
                         break;
                     }
                 }
             }
-            Ok(ServiceEvent::ServiceRemoved(_, full)) => {
-                if let Some(key) = label(&full) {
-                    result.remove(&key);
-                }
-            }
-            Ok(_) => {}
-            Err(_) => break,
+            else => return Err(Error::new(
+                Code::Unavailable,
+                "No matching collector. Check the address and BIRDSONG_PIN.",
+            )),
         }
     }
-    let _ = daemon.stop_browse(SERVICE);
-    let _ = daemon.shutdown();
-    Ok(result)
-}
-
-pub(crate) fn resolve(remote: &str) -> Result<Vec<SocketAddr>> {
-    let Some(instance) = remote.strip_prefix('@') else {
-        return remote
-            .parse()
-            .map(|addr| vec![addr])
-            .map_err(|_| Error::invalid("Use IP:PORT or @NAME for --remote"));
-    };
-    let key = name(instance)?;
-    browse(Duration::from_millis(1500), Some(&key))?
-        .remove(&key)
-        .ok_or_else(|| {
-            Error::new(
-                Code::Unavailable,
-                "Collector not discovered. Try birdsong discover or use IP:PORT.",
-            )
-        })
 }
 
 pub(crate) fn list(ms: u64, json: bool) -> Result<()> {
-    let entries = browse(Duration::from_millis(ms), None)?;
+    let entries = browse(Duration::from_millis(ms))?;
     if json {
         return crate::emit(&entries);
     }
@@ -201,6 +284,69 @@ pub(crate) fn list(ms: u64, json: bool) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn later_announcements_can_win_while_an_earlier_address_is_pending() {
+        let slow = "192.0.2.1:4433".parse().unwrap();
+        let other = "192.0.2.2:4433".parse().unwrap();
+        let mut announcements = [vec![slow], vec![slow, other]].into_iter();
+        let mut attempted = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            race(
+                async || match announcements.next() {
+                    Some(addresses) => Ok(addresses),
+                    None => std::future::pending().await,
+                },
+                |addr| {
+                    attempted.push(addr);
+                    async move {
+                        if addr == slow {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(addr)
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, other);
+        assert_eq!(attempted, [slow, other]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_earlier_attempt_can_win_after_a_later_one_fails() {
+        let first = "192.0.2.1:4433".parse().unwrap();
+        let second = "192.0.2.2:4433".parse().unwrap();
+        let mut announcement = Some(vec![first, second]);
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            race(
+                async || match announcement.take() {
+                    Some(addresses) => Ok(addresses),
+                    None => std::future::pending().await,
+                },
+                |addr| {
+                    let ready = ready.clone();
+                    async move {
+                        if addr == second {
+                            ready.notify_one();
+                            return Err(Error::invalid("unreachable candidate"));
+                        }
+                        ready.notified().await;
+                        Ok(addr)
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, first);
+    }
 
     #[test]
     fn announcements_follow_bind_and_include_only_protocol_metadata() {
@@ -233,6 +379,8 @@ mod tests {
                 "[::1]:4433".parse().unwrap()
             ]
         );
-        assert_eq!(resolve("192.0.2.1:4433").unwrap(), candidates[..1]);
+        assert!(
+            matches!(Target::parse("192.0.2.1:4433"), Ok(Target::Address(addr)) if addr == candidates[0])
+        );
     }
 }

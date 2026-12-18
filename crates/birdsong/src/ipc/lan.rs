@@ -78,7 +78,7 @@ async fn read_frame(rx: &mut RecvStream, limit: u64) -> Result<Vec<u8>> {
 }
 
 pub(crate) struct Peer {
-    addresses: Vec<SocketAddr>,
+    target: crate::discovery::Target,
     pin: Sha256Digest,
     key: [u8; 32],
     device: String,
@@ -110,7 +110,7 @@ impl Peer {
             )
         })?;
         Ok(Self {
-            addresses: crate::discovery::resolve(address)?,
+            target: crate::discovery::Target::parse(address)?,
             pin,
             key,
             device,
@@ -122,7 +122,7 @@ impl Peer {
     }
 
     async fn dial(
-        &self,
+        pin: Sha256Digest,
         address: SocketAddr,
     ) -> Result<(Endpoint<endpoint_side::Client>, Connection)> {
         let bind = if address.is_ipv4() {
@@ -132,7 +132,7 @@ impl Peer {
         };
         let config = ClientConfig::builder()
             .with_bind_address(bind.parse().expect("static bind address"))
-            .with_server_certificate_hashes([self.pin.clone()])
+            .with_server_certificate_hashes([pin])
             .build();
         let endpoint = Endpoint::client(config).map_err(unavailable)?;
         endpoint
@@ -140,19 +140,6 @@ impl Peer {
             .await
             .map(|connection| (endpoint, connection))
             .map_err(unavailable)
-    }
-
-    async fn connect(&self) -> Result<(Endpoint<endpoint_side::Client>, Connection)> {
-        let mut remaining = self.addresses.iter().take(8).peekable();
-        while let Some(&address) = remaining.next() {
-            if remaining.peek().is_none() {
-                return self.dial(address).await;
-            }
-            if let Ok(Ok(pair)) = timeout(Duration::from_millis(175), self.dial(address)).await {
-                return Ok(pair);
-            }
-        }
-        Err(unavailable("no addresses"))
     }
 
     pub(super) fn open(&self, request: Request) -> Result<Stream> {
@@ -163,7 +150,10 @@ impl Peer {
         let (endpoint, connection, send, recv) = runtime.block_on(async {
             timeout(SETUP, async {
                 // Try address alternatives only before sending a request.
-                let (endpoint, connection) = self.connect().await?;
+                let (endpoint, connection) = self
+                    .target
+                    .connect(|addr| Self::dial(self.pin.clone(), addr))
+                    .await?;
                 let (mut send, recv) = connection
                     .open_bi()
                     .await

@@ -70,8 +70,11 @@ birdsong --remote '@studio' watch
 ```
 
 You can also set `BIRDSONG_REMOTE` to `@studio`. Each command does a fresh
-lookup, allowing up to 1.5 seconds for a repeated query. If your
-network blocks multicast or discovery is slow, use the explicit address.
+lookup. Birdsong keeps listening for new addresses while it tries up to
+eight distinct candidates in parallel. Discovery and connection setup share
+a 1.5 second deadline. Only the first connection that verifies the pin gets
+the pairing token and request. If multicast is blocked or slow, use the
+explicit address.
 
 Anyone on the network can see or announce a service. Birdsong advertises
 `_birdsong._udp.local.` with the chosen name, address, port and two TXT
