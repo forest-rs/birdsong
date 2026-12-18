@@ -913,6 +913,7 @@ mod lan {
                 .command()
                 .args(["serve", "--listen", "127.0.0.1:0"])
                 .args(extra)
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -925,10 +926,20 @@ mod lan {
                 .unwrap()
                 .split_once("  BIRDSONG_PIN=")
                 .unwrap();
-            assert!(
-                lines.next().unwrap().unwrap().contains("Listening"),
-                "local socket did not start"
-            );
+            if extra.contains(&"--watch") {
+                let stdout = f.server.as_mut().unwrap().stdout.as_mut().unwrap();
+                let first = BufReader::new(stdout).lines().next().unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&first).unwrap()["data"]["sessions"],
+                    json!([]),
+                    "combined collector should start with an empty roster"
+                );
+            } else {
+                assert!(
+                    lines.next().unwrap().unwrap().contains("Listening"),
+                    "local socket did not start"
+                );
+            }
             let client = f.root.join("client");
             fs::create_dir(&client).unwrap();
             fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
@@ -964,6 +975,32 @@ mod lan {
             .unwrap();
             assert!(child.wait().unwrap().success(), "remote report failed");
         }
+    }
+
+    #[test]
+    fn finite_collector_exits_with_an_idle_network_subscriber() {
+        // Count the initial roster and one local update. A count of one
+        // would let the collector exit before the network watch connects.
+        let mut pair = Pair::serve(&["--watch", "--json", "--count", "2", "--interval", "3600"]);
+        let remote = Live::from_command(pair.remote("pc"), &["subscribe", "--repo", "."]);
+        assert_eq!(remote.next()["kind"], "baseline");
+        // The remote device has a different workspace key, so its read stays idle.
+        let start = Instant::now();
+        pair.f.hook(CODEX, "SessionStart", json!({}));
+        let server = pair.f.server.as_mut().unwrap();
+        let exit = loop {
+            if let Some(exit) = server.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "collector did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(exit.success(), "{exit}");
+        assert!(!pair.f.root.join("home/collector.sock").exists());
+        drop(remote);
     }
 
     #[test]

@@ -346,7 +346,7 @@ pub(crate) fn prepare(home: &Path) -> Result<BoundHome> {
 
 pub(crate) fn serve(
     home: BoundHome,
-    mut store: Collector,
+    store: Collector,
     #[cfg(feature = "lan")] listen_addr: Option<(std::net::SocketAddr, Option<String>)>,
     ready: impl FnOnce(&Path),
     watch: Option<(
@@ -359,6 +359,9 @@ pub(crate) fn serve(
     let _network = listen_addr
         .map(|addr| super::lan::start(&home.socket, addr, tx.clone()))
         .transpose()?;
+    // Drop the feed before the network runtime joins its blocking readers.
+    // Closing their channels wakes idle subscriptions on every exit path.
+    let mut store = store;
     let socket = home.socket;
     if let Ok(meta) = socket.symlink_metadata() {
         if !meta.file_type().is_socket() {
