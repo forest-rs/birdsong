@@ -77,8 +77,10 @@ report activity in any workspace where the host enables it. Disable the plugin
 in the host to stop reporting.
 
 To verify delivery, take a turn in the agent and run `birdsong who --repo .`
-in the same checkout. The roster shows recent observations. A quiet agent
-can disappear after five minutes, and a shared edit never grants a lock.
+in the same checkout. The roster shows recent observations. Most quiet sessions
+expire after five minutes. Permission requests stay visible for up to an
+hour by default. Check the host to see if approval is still pending. A
+shared edit never grants a lock.
 
 ## Check a workspace
 

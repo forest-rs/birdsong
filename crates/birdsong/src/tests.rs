@@ -372,3 +372,65 @@ fn subscribers_follow_refresh_edit_expiry_and_session_expiry() {
     assert_eq!(end.removed.len(), 1);
     assert!(end.rows.is_empty());
 }
+
+#[test]
+fn approval_survives_five_minutes_but_edits_and_ordinary_sessions_expire() {
+    let mut store = Collector::new(300_000, 60_000);
+    let mut feed = store.subscribe(None, 0).unwrap();
+    feed.next().unwrap();
+    store
+        .apply(signal(Host::Codex, "PostToolUse", true), 0)
+        .unwrap();
+    store
+        .apply(signal(Host::Codex, "PermissionRequest", true), 1)
+        .unwrap();
+    store
+        .apply(signal(Host::Claude, "PermissionDenied", false), 1)
+        .unwrap();
+    store.maintenance(300_001);
+    let rows = store.rows(None, 300_001);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, Phase::PermissionRequested);
+    assert_eq!(rows[0].age_ms, 300_000);
+    assert_eq!(rows[0].expires_in_ms, 3_300_000);
+    assert!(rows[0].recent_edits.is_empty());
+    assert_eq!(store.next_expiry_ms(), Some(3_600_001));
+    store.maintenance(3_600_001);
+    assert!(store.rows(None, 3_600_001).is_empty());
+    for _ in 0..4 {
+        feed.next().unwrap();
+    }
+    let expiry = feed.next().unwrap().unwrap();
+    assert_eq!(expiry.removed.len(), 1);
+    assert_eq!(expiry.removed[0].1.host, Harness::Builtin(Host::Codex));
+}
+
+#[test]
+fn approval_refresh_resume_and_end_use_the_actual_deadline() {
+    let mut store = Collector::new(100, 30).with_approval_lease(600);
+    let request = || signal(Host::Claude, "PermissionRequest", false);
+    let first = store.apply(request(), 0).unwrap();
+    assert_eq!(
+        store.apply(request(), 200).unwrap().sequence,
+        first.sequence
+    );
+    assert_eq!(store.next_expiry_ms(), Some(800));
+    store
+        .apply(signal(Host::Claude, "PostToolUse", false), 400)
+        .unwrap();
+    assert_eq!(store.rows(None, 420)[0].expires_in_ms, 80);
+    store.maintenance(500);
+    assert!(store.rows(None, 500).is_empty());
+    store.apply(request(), 501).unwrap();
+    store
+        .apply(signal(Host::Claude, "SessionEnd", false), 502)
+        .unwrap();
+    assert!(store.rows(None, 502).is_empty());
+    assert_eq!(
+        Collector::new(100, 30)
+            .with_approval_lease(10)
+            .status(0)
+            .approval_lease_ms,
+        Some(100)
+    );
+}

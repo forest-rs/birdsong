@@ -17,6 +17,7 @@ use crate::feed::{Batch, Feed, Subscription};
 use crate::{Error, Result};
 
 type Presence = Schema<Session, Workspace, String, Harness, (), Signal>;
+pub(crate) const DEFAULT_APPROVAL_SECS: u64 = 3600;
 const MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +41,8 @@ pub(crate) struct Row {
 pub(crate) struct Status {
     pub(crate) uptime_ms: u64,
     pub(crate) lease_ms: u64,
+    #[serde(default)]
+    pub(crate) approval_lease_ms: Option<u64>,
     pub(crate) edit_window_ms: u64,
     pub(crate) sequence: u64,
     pub(crate) sessions: usize,
@@ -63,6 +66,7 @@ pub(crate) struct Collector {
     store: InMemoryStore<Presence>,
     feed: Feed,
     lease_ms: u64,
+    approval_lease_ms: u64,
     edit_window_ms: u64,
 }
 
@@ -72,8 +76,14 @@ impl Collector {
             store: InMemoryStore::new(),
             feed: Feed::default(),
             lease_ms,
+            approval_lease_ms: lease_ms.max(DEFAULT_APPROVAL_SECS * 1000),
             edit_window_ms: edit_window_ms.min(lease_ms),
         }
+    }
+
+    pub(crate) fn with_approval_lease(mut self, ms: u64) -> Self {
+        self.approval_lease_ms = ms.max(self.lease_ms);
+        self
     }
 
     pub(crate) fn maintenance(&mut self, now: u64) {
@@ -146,6 +156,7 @@ impl Collector {
         Status {
             uptime_ms: now,
             lease_ms: self.lease_ms,
+            approval_lease_ms: Some(self.approval_lease_ms),
             edit_window_ms: self.edit_window_ms,
             sequence: stats.last_sequence,
             sessions: stats.active_subjects,
@@ -238,8 +249,13 @@ impl Collector {
                 Phase::Working | Phase::RunningTool => Activity::Acting,
                 _ => Activity::Idle,
             };
+            let lease = if phase == Phase::PermissionRequested {
+                self.approval_lease_ms
+            } else {
+                self.lease_ms
+            };
             self.store.publish(
-                update(None, self.lease_ms)
+                update(None, lease)
                     .set_activity(activity)
                     .set_extension(Signal {
                         phase,
@@ -290,6 +306,9 @@ impl Collector {
                     .extension_facets()
                     .next()
                     .expect("session has a phase");
+                let Expiry::At(deadline) = state.expiry else {
+                    unreachable!("all Birdsong observations have finite leases")
+                };
                 rows.insert(
                     key,
                     Row {
@@ -298,7 +317,7 @@ impl Collector {
                         phase: signal.phase,
                         files_enabled: signal.files_enabled,
                         age_ms,
-                        expires_in_ms: self.lease_ms.saturating_sub(age_ms),
+                        expires_in_ms: deadline.get().saturating_sub(now),
                         recent_edits: Vec::new(),
                     },
                 );

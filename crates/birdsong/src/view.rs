@@ -199,12 +199,12 @@ impl Roster {
             };
             writeln!(
                 out,
-                "  {phase}{}{phase:#} {host}{:<host_width$}{host:#} {muted}{:<17}{muted:#} {phase}{:<21}{phase:#} {muted}{:>4}s ago{muted:#}",
+                "  {phase}{}{phase:#} {host}{:<host_width$}{host:#} {muted}{:<17}{muted:#} {phase}{:<21}{phase:#} {muted}{:>5} ago{muted:#}",
                 if attention { "!" } else { "•" },
                 row.session.host.label(),
                 actor,
                 row.phase.label(),
-                row.age_ms / 1000
+                crate::ui::duration(row.age_ms)
             )
             .unwrap();
             for edit in &row.recent_edits {

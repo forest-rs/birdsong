@@ -125,7 +125,7 @@ pub(crate) fn status(s: &Status, output: Output) -> String {
     let mut text = format!(
         "{title}    {ok}Online{ok:#} for {}\n\n\
         {indent}{muted}Roster    {muted:#}  {bold}{}{bold:#}  ·  {} {}  ·  sequence {}\n\
-        {indent}{muted}Retention {muted:#}  {} session lease  ·  {} edit window\n\
+        {indent}{muted}Retention {muted:#}  {} session lease  ·  {} edit window  ·  {} approval lease\n\
         {indent}{muted}Activity  {muted:#}  {} recorded  ·  {} refreshed  ·  {} expired  ·  {} retracted",
         duration(s.uptime_ms),
         sessions(s.sessions),
@@ -134,6 +134,7 @@ pub(crate) fn status(s: &Status, output: Output) -> String {
         s.sequence,
         duration(s.lease_ms),
         duration(s.edit_window_ms),
+        duration(s.approval_lease_ms.unwrap_or(s.lease_ms)),
         s.recorded,
         s.refreshed,
         s.expired,

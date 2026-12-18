@@ -176,7 +176,13 @@ timestamps signals on arrival and expires them using its monotonic clock.
 | Session end | Remove the session and its children |
 
 The latest observed signal wins. Hosts can omit events, tools can overlap and
-a quiet agent may still be working. Silence expires a row after 300 seconds.
+a quiet agent may still be working. Most rows expire after 300 quiet seconds.
+Permission requests stay visible for one hour by default, or until the next
+phase or session end. Set `serve --approval-secs N` to change this window
+(1 to 86400 seconds, with the session lease as a minimum). This only
+extends the request observation. Failures and resumed activity use the
+ordinary lease. `status --json` reports the effective `approval_lease_ms`.
+Restart the collector after upgrading to enable the longer window.
 Recent edits expire independently after 60 seconds, capped by the session
 lease. Override these with `serve --lease-secs N --edit-secs N`. Repeated
 signals refresh a lease. No background heartbeat keeps abandoned work alive.

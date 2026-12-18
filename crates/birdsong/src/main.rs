@@ -67,6 +67,9 @@ enum Command {
         /// Expire a session after this many seconds without a signal.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
         lease_secs: u64,
+        /// Keep a permission request for at least this many quiet seconds.
+        #[arg(long, default_value_t = collector::DEFAULT_APPROVAL_SECS, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        approval_secs: u64,
         /// Keep recent edit signals for this many seconds, capped by the lease.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
         edit_secs: u64,
@@ -183,6 +186,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Doctor => return plugins::inspect(Some(&home()?), output),
         Command::Serve {
             lease_secs,
+            approval_secs,
             edit_secs,
             watch,
             display,
@@ -209,7 +213,8 @@ fn run(cli: Cli) -> Result<()> {
             };
             return ipc::serve(
                 home,
-                Collector::new(lease_secs * 1000, edit_secs * 1000),
+                Collector::new(lease_secs * 1000, edit_secs * 1000)
+                    .with_approval_lease(approval_secs * 1000),
                 |socket| {
                     let palette = output.palette(io::stderr());
                     let title = palette.title("Collector");

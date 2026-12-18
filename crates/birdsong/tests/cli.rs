@@ -337,6 +337,8 @@ fn combined_watch_serves_clients_and_only_filters_its_display() {
             "1",
             "--lease-secs",
             "30",
+            "--approval-secs",
+            "600",
             "--edit-secs",
             "20",
         ])
@@ -365,6 +367,7 @@ fn combined_watch_serves_clients_and_only_filters_its_display() {
     assert_eq!(sample(), f.query(&["watch", "--count", "1"]));
     let status = f.query(&["status"]);
     assert_eq!(status["lease_ms"], 30000);
+    assert_eq!(status["approval_lease_ms"], 600_000);
     assert_eq!(status["edit_window_ms"], 20000);
     let busy = f
         .command()
