@@ -327,13 +327,18 @@ pub(crate) fn subscribe(
         let Some(batch) = remote.next()? else {
             continue;
         };
+        let baseline = batch.baseline;
+        if baseline {
+            // Restarts can reset the collector sequence and the whole roster.
+            state = Projection::default();
+        }
         let sequence = batch.sequence;
         let events = state.apply(batch, file.as_deref(), &families);
-        if sent > 0 && events.is_empty() {
+        if !baseline && events.is_empty() {
             continue;
         }
         Frame {
-            kind: if sent == 0 { "baseline" } else { "delta" },
+            kind: if baseline { "baseline" } else { "delta" },
             sequence,
             events,
         }

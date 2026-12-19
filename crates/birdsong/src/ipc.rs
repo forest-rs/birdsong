@@ -87,15 +87,17 @@ impl Client {
         }
     }
 
-    pub(crate) fn subscribe(&self, scope: Option<Workspace>) -> Result<Remote> {
+    pub(crate) fn subscribe(self, scope: Option<Workspace>, _json: bool) -> Result<Remote> {
         let mut mirror = Mirror::default();
         let scope = scope.map_or(ruthere::WatchScope::All, ruthere::WatchScope::Context);
         let request = Request::Watch(mirror.begin(&scope));
         let transport = match self {
             #[cfg(unix)]
-            Self::Local(home) => Transport::Local(local::Remote::open(home, request)?),
+            Self::Local(home) => Transport::Local(local::Remote::open(&home, request)?),
             #[cfg(feature = "lan")]
-            Self::Lan(peer) => Transport::Lan(Box::new(peer.open(request)?)),
+            Self::Lan(peer) => {
+                Transport::Lan(Box::new(lan::Watch::open(peer, scope, request, _json)?))
+            }
         };
         Ok(Remote { transport, mirror })
     }
@@ -110,23 +112,19 @@ enum Transport {
     #[cfg(unix)]
     Local(local::Remote),
     #[cfg(feature = "lan")]
-    Lan(Box<lan::Stream>),
+    Lan(Box<lan::Watch>),
 }
 
 impl Remote {
     pub(crate) fn next(&mut self) -> Result<Option<Batch>> {
-        let packet = match &mut self.transport {
+        match &mut self.transport {
             #[cfg(unix)]
-            Transport::Local(stream) => stream.next()?,
-            #[cfg(feature = "lan")]
-            Transport::Lan(stream) => match stream.receive()? {
-                Response::Update(batch) => batch,
-                _ => return Err(Error::invalid("Expected a subscription update")),
+            Transport::Local(stream) => match stream.next()? {
+                Some(packet) => self.mirror.apply(packet),
+                None => Ok(None),
             },
-        };
-        match packet {
-            Some(packet) => self.mirror.apply(packet),
-            None => Ok(None),
+            #[cfg(feature = "lan")]
+            Transport::Lan(watch) => watch.next(&mut self.mirror),
         }
     }
 }

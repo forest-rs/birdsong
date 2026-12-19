@@ -17,6 +17,8 @@ use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
 use super::{RESPONSE_MAX, Request, Response, protocol};
 use crate::identity::Identity;
+use crate::model::Batch;
+use crate::replication::{Mirror, Scope};
 use crate::{Code, Error, Result};
 
 #[cfg(unix)]
@@ -198,5 +200,81 @@ impl Stream {
             Response::Failed(error) => Err(error),
             response => Ok(response),
         }
+    }
+}
+
+/// Only established reads may reconnect. A report can already have taken
+/// effect when the response is lost, so one-shot requests never retry.
+pub(super) struct Watch {
+    peer: Peer,
+    scope: Scope,
+    stream: Stream,
+    ready: bool,
+    json: bool,
+}
+
+impl Watch {
+    pub(super) fn open(peer: Peer, scope: Scope, request: Request, json: bool) -> Result<Self> {
+        let stream = peer.open(request)?;
+        Ok(Self {
+            peer,
+            scope,
+            stream,
+            ready: false,
+            json,
+        })
+    }
+
+    fn read(&mut self, mirror: &mut Mirror) -> Result<Option<Batch>> {
+        match self.stream.receive()? {
+            Response::Update(Some(packet)) => mirror.apply(packet),
+            Response::Update(None) if self.ready => Ok(None),
+            _ => Err(Error::invalid("Expected a subscription update")),
+        }
+    }
+
+    fn reconnect(&mut self, mirror: &mut Mirror) -> Result<Batch> {
+        let mut fresh = Mirror::default();
+        self.stream = self.peer.open(Request::Watch(fresh.begin(&self.scope)))?;
+        let baseline = self
+            .read(&mut fresh)?
+            .filter(|b| b.baseline)
+            .ok_or_else(|| Error::invalid("Expected a replacement baseline"))?;
+        *mirror = fresh;
+        Ok(baseline)
+    }
+
+    pub(super) fn next(&mut self, mirror: &mut Mirror) -> Result<Option<Batch>> {
+        let mut failure = match self.read(mirror) {
+            Ok(batch) => {
+                self.ready = true;
+                return Ok(batch);
+            }
+            Err(error)
+                if self.ready && matches!(error.code, Code::StreamClosed | Code::Timeout) =>
+            {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+        if !self.json {
+            eprintln!("Collector disconnected. Roster may be stale. Reconnecting…");
+        }
+        for delay in [100, 300, 1000, 2000, 4000] {
+            std::thread::sleep(Duration::from_millis(delay));
+            match self.reconnect(mirror) {
+                Ok(batch) => return Ok(Some(batch)),
+                Err(err)
+                    if matches!(
+                        err.code,
+                        Code::Unavailable | Code::Timeout | Code::StreamClosed | Code::Busy
+                    ) =>
+                {
+                    failure = err;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(failure)
     }
 }

@@ -302,7 +302,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Watch(display) => {
             let client = client()?;
             let selection = display.filter.resolve(&client.identity()?)?;
-            let mut remote = client.subscribe(selection.workspace)?;
+            let mut remote = client.subscribe(selection.workspace, output.json)?;
             return stream::watch(
                 || remote.next(),
                 selection.file,
@@ -318,7 +318,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let client = client()?;
             let selection = filter.resolve(&client.identity()?)?;
-            let remote = client.subscribe(selection.workspace)?;
+            let remote = client.subscribe(selection.workspace, output.json)?;
             return stream::subscribe(remote, selection.file, events, count, output);
         }
     };

@@ -86,7 +86,14 @@ The JSON result maps unverified names to candidate addresses.
 Use this for your own trusted machines. Anyone with the pairing key can
 read the whole roster and publish observations. Device labels are self-reported.
 The collector timestamps and expires observations. A connection closing never
-removes a session immediately. The next connection starts with a fresh roster.
+removes a session immediately.
+
+Established LAN `watch` and `subscribe` readers retry a dropped connection
+up to five times with increasing delays. Each retry uses the same pin,
+device and workspace filter. A successful reconnect replaces the entire
+view with a fresh baseline, even when empty. Changes during a gap can be
+missed. Initial connection failures, rejected credentials and one-shot
+requests (including reports) do not trigger automatic retries.
 
 The collector stores its certificate and private key in `lan-identity.pem`
 (mode 0600). **Never copy this file to clients.** Restarts reuse the same

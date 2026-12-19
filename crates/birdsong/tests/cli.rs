@@ -779,9 +779,13 @@ impl Live {
     }
 
     fn next(&self) -> Value {
+        self.next_with_timeout(6)
+    }
+
+    fn next_with_timeout(&self, seconds: u64) -> Value {
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(6))
+            .recv_timeout(Duration::from_secs(seconds))
             .expect("missing stream frame");
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["version"], 1, "stream schema changed");
@@ -1176,6 +1180,45 @@ mod lan {
         let err: Value = serde_json::from_slice(&result.stderr).unwrap();
         assert_eq!(err["error"]["code"], "identity_key");
         assert_eq!(fs::read(file).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn remote_readers_replace_old_state_even_on_an_empty_restart() {
+        let mut pair = Pair::start();
+        pair.report("pc", "permission_requested");
+        let attention = Live::from_command(
+            pair.remote("pc"),
+            &["subscribe", "--repo", ".", "--events", "attention"],
+        );
+        let roster = Live::from_command(
+            pair.remote("pc"),
+            &["watch", "--repo", ".", "--interval", "3600"],
+        );
+        assert_eq!(
+            attention.next()["events"][0]["phase"],
+            "permission_requested"
+        );
+        assert_eq!(roster.next()["sessions"].as_array().unwrap().len(), 1);
+
+        pair.restart();
+        assert_eq!(
+            attention.next_with_timeout(15),
+            json!({"kind":"baseline","sequence":0,"events":[]})
+        );
+        assert_eq!(roster.next_with_timeout(15)["sessions"], json!([]));
+
+        pair.report("other", "permission_requested");
+        pair.report("pc", "permission_requested");
+        let delta = attention.next();
+        assert_eq!(delta["kind"], "delta");
+        assert_eq!(delta["events"][0]["phase"], "permission_requested");
+        assert!(
+            delta["events"][0]["workspace"]["name"]
+                .as_str()
+                .unwrap()
+                .ends_with(" @ pc")
+        );
+        assert_eq!(roster.next()["sessions"].as_array().unwrap().len(), 1);
     }
 
     #[test]
