@@ -83,6 +83,7 @@ pub(crate) fn report(
         }
     }
     Ok(Event {
+        tool: None,
         session: Session::new(identity, host, &input.session_id, input.agent_id.as_deref()),
         workspace,
         phase,

@@ -3,7 +3,7 @@
 
 //! The public roster and internal batch shapes shared by readers and collectors.
 
-use crate::event::{Phase, Session, Workspace};
+use crate::event::{Completion, Phase, Session, Tool, Workspace};
 use crate::probe::{LockId, LockKind, ObservationOrigin};
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +13,28 @@ pub(crate) struct Edit {
     pub(crate) age_ms: u64,
 }
 
+/// A completed tool, aged independently of later turn-stop notifications.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct RecentTool {
+    pub(crate) tool: Tool,
+    pub(crate) age_ms: u64,
+}
+
+impl Completion {
+    pub(crate) fn recent(self, now: u64) -> RecentTool {
+        RecentTool {
+            tool: self.tool,
+            age_ms: now.saturating_sub(self.at_ms),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Row {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool: Option<Tool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_tool: Option<RecentTool>,
     pub(crate) workspace: Workspace,
     pub(crate) session: Session,
     pub(crate) phase: Phase,

@@ -212,8 +212,8 @@ them using its monotonic clock.
 | Signal | Effect |
 | --- | --- |
 | Session start, prompt submission | Ready, then working |
-| Tool start | Reading, editing or using a tool |
-| Tool completion | Working, with optional recent edits |
+| Tool start | Reading, editing or using a tool, with a category when available |
+| Tool completion | Working, with the last tool category and optional recent edits |
 | Permission request, reported failure | Appears in attention |
 | Turn stop, interrupt | Idle or interrupted |
 | Subagent start and stop | Separate row when the host supplies an agent ID, then removal |
@@ -231,8 +231,23 @@ Recent edits expire independently after 60 seconds, capped by the session
 lease. Override these with `serve --lease-secs N --edit-secs N`. Repeated
 signals refresh a lease. No background heartbeat keeps abandoned work alive.
 
-Only harness names, workspace labels, local handles, phase, file-sharing settings and
-optional relative filenames cross the local socket. The adapter discards
+The roster keeps the phase separate from tool detail. `tool` is the current,
+requested or failed tool category. After a completion, `last_tool` contains
+`tool` and `age_ms` measured from that completion, including through an idle
+turn stop. A new prompt, tool start or checkout clears it. A tool completion
+does not establish that a shell command succeeded. If the host omits the
+tool name, the roster can show just the phase.
+
+In `subscribe` presence events, `tool` and `last_tool` are optional category
+strings. Attention events may include `tool`. Category changes produce
+events, elapsed time alone does not. Categories are `shell`, `read`,
+`search`, `edit`, `web`, `agent`, `plan`, `question`, `integration` and
+`other`. The hook never forwards custom tool names. Update clients and
+restart the collector together when trying this draft.
+
+The adapter shares workspace labels, keyed handles, harnesses, activity,
+lock observations, file-sharing settings and optional relative filenames.
+It discards
 prompts, transcripts, raw session IDs, patch bodies, shell commands and tool
 output. Other processes running as your user can query and report signals.
 The local collector provides no authentication or durable history.

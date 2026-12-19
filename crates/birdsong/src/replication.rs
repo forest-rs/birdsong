@@ -217,6 +217,8 @@ impl Mirror {
                 workspace: actor.0,
                 session: actor.1,
                 phase: signal.phase,
+                tool: signal.tool,
+                last_tool: signal.last_tool.map(|last| last.recent(now)),
                 files_enabled: signal.files_enabled,
                 age_ms: now.saturating_sub(state.observed_at.get()),
                 phase_age_ms: Some(now.saturating_sub(signal.since_ms)),

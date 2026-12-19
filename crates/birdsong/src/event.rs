@@ -155,8 +155,71 @@ impl Phase {
     }
 }
 
+/// Only these categories cross the hook boundary. Raw tool names can contain
+/// user-defined server names and other private identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tool {
+    Shell,
+    Read,
+    Search,
+    Edit,
+    Web,
+    Agent,
+    Plan,
+    Question,
+    Integration,
+    Other,
+}
+
+impl Tool {
+    fn from_hook(event: &str, name: Option<&str>) -> Option<Self> {
+        match event {
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
+            | "PermissionDenied" => {}
+            _ => return None,
+        }
+        Some(match name? {
+            "Bash" | "PowerShell" | "Shell" | "shell" | "shell_command" | "exec_command"
+            | "run_command" | "write_stdin" => Self::Shell,
+            "Read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => {
+                Self::Read
+            }
+            "Grep" | "Glob" | "grep_search" | "find_by_name" | "list_dir" => Self::Search,
+            "Edit"
+            | "Write"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "apply_patch"
+            | "edit_file"
+            | "write_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file" => Self::Edit,
+            "WebSearch" | "WebFetch" | "web_search" | "search_web" | "read_url_content" => {
+                Self::Web
+            }
+            "Agent" | "Task" | "spawn_agent" | "wait_agent" => Self::Agent,
+            "TodoWrite" | "update_plan" | "EnterPlanMode" | "ExitPlanMode" => Self::Plan,
+            "AskUserQuestion" | "request_user_input" => Self::Question,
+            n if n.starts_with("mcp__") => Self::Integration,
+            _ => Self::Other,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Completion {
+    pub(crate) tool: Tool,
+    pub(crate) at_ms: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Signal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool: Option<Tool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_tool: Option<Completion>,
     pub(crate) phase: Phase,
     pub(crate) files_enabled: bool,
     /// Collector clock timestamp when the current phase began (survives same-phase refreshes).
@@ -201,6 +264,9 @@ impl ruthere::ExtensionFacet for Facet {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Event {
+    /// Fixed category for a tool start, completion, failure or permission request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool: Option<Tool>,
     pub(crate) session: Session,
     pub(crate) workspace: Workspace,
     pub(crate) phase: Phase,
@@ -444,6 +510,13 @@ fn normalize_antigravity(
         ));
     }
     let event = input.hook_event_name.as_str();
+    let tool = Tool::from_hook(
+        event,
+        input
+            .tool_call
+            .as_ref()
+            .and_then(|call| call.name.as_deref()),
+    );
     let failed_tool = input
         .error
         .as_deref()
@@ -503,6 +576,7 @@ fn normalize_antigravity(
     );
     Ok((
         Event {
+            tool,
             session,
             workspace,
             phase,
@@ -535,6 +609,7 @@ fn normalize_inner(
         ));
     }
     let event = input.hook_event_name.as_str();
+    let tool = Tool::from_hook(event, input.tool_name.as_deref());
     let phase = match event {
         "SessionStart" => Phase::Ready,
         "UserPromptSubmit" | "SubagentStart" | "PostToolUse" => Phase::Working,
@@ -569,6 +644,7 @@ fn normalize_inner(
     let session = Session::new(identity, Harness::Builtin(host), &input.session_id, agent);
     Ok((
         Event {
+            tool,
             session,
             workspace,
             phase,

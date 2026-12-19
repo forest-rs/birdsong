@@ -12,7 +12,8 @@ use ruthere::{
 
 use crate::Code;
 use crate::event::{
-    Event, Facet, FacetKind, LockSignal, MAX_FILES, Phase, Signal, Workspace, valid_file,
+    Completion, Event, Facet, FacetKind, LockSignal, MAX_FILES, Phase, Signal, Workspace,
+    valid_file,
 };
 use crate::feed::{Feed, Subscription};
 use crate::model::{ActiveLock, Edit, ObserveReceipt, Receipt, RosterSnapshot, Row, Status};
@@ -256,6 +257,7 @@ impl Collector {
 
     pub(crate) fn apply(&mut self, event: Event, now: u64) -> Result<Receipt> {
         let Event {
+            tool,
             session,
             workspace,
             phase,
@@ -283,6 +285,13 @@ impl Collector {
         let origin = ObservationOrigin::Hook(session.host.clone());
         let scope = WatchScope::Subject(actor.clone());
 
+        // A post-tool hook resumes work. Keep that observation through Stop,
+        // without attributing it to a new prompt, checkout or active tool.
+        let mut last_tool = if phase == Phase::Working {
+            tool.map(|tool| Completion { tool, at_ms: now })
+        } else {
+            None
+        };
         let mut stale_intents = Vec::new();
         let (removed, since_ms) = if phase == Phase::Ended && session.agent.is_none() {
             let matching = self
@@ -341,9 +350,13 @@ impl Collector {
                     None => {
                         if let Some(Facet::Session(prev)) =
                             entry.extension_facet(&FacetKind::Session)
-                            && prev.phase == phase
                         {
-                            prev_since = Some(prev.since_ms);
+                            if prev.phase == phase {
+                                prev_since = Some(prev.since_ms);
+                            }
+                            if phase == Phase::Idle {
+                                last_tool = prev.last_tool;
+                            }
                         }
                     }
                     Some(ResourceKey::Edit(file)) => {
@@ -416,6 +429,8 @@ impl Collector {
                     update(None, lease)
                         .set_activity(activity)
                         .set_extension(Facet::Session(Signal {
+                            tool: if phase == Phase::Working { None } else { tool },
+                            last_tool,
                             phase,
                             files_enabled,
                             since_ms,
@@ -512,6 +527,8 @@ impl Collector {
                                     session: session.clone(),
                                     workspace: address.context.clone(),
                                     phase: signal.phase,
+                                    tool: signal.tool,
+                                    last_tool: signal.last_tool.map(|last| last.recent(now)),
                                     files_enabled: signal.files_enabled,
                                     age_ms,
                                     phase_age_ms: Some(now.saturating_sub(signal.since_ms)),

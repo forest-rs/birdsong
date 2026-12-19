@@ -394,10 +394,19 @@ impl Roster {
                     if attention { "!" } else { "•" },
                     row.session.host.label(),
                     actor,
-                    row.phase.label(),
+                    crate::ui::activity(row.phase, row.tool),
                     crate::ui::duration(row.age_ms)
                 )
                 .unwrap();
+                if let Some(last) = row.last_tool {
+                    writeln!(
+                        out,
+                        "      {muted}last{muted:#}  {}  {muted}{} ago{muted:#}",
+                        last.tool.label(),
+                        crate::ui::duration(last.age_ms)
+                    )
+                    .unwrap();
+                }
                 for intent in &row.pending_edits {
                     let shared = self.is_shared(&row.workspace, &intent.file);
                     let other_worktrees = self.other_worktrees(&row.workspace, &intent.file);

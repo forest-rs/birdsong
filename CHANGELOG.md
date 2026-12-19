@@ -14,6 +14,8 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 ### Added
 
+- Show current and recently completed tool categories in the roster without
+  sharing tool names, arguments or commands.
 - Observe Cargo build locks (`target/debug` and `target/release`) and Git index locks
   (`<git-dir>/index.lock`) via non-blocking local probes with `birdsong locks`,
   `birdsong observe`, `birdsong serve --observe DIR`, `subscribe --events locks`

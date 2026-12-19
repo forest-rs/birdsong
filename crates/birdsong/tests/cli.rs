@@ -110,7 +110,11 @@ impl Fixture {
         assert_eq!(response["ok"], success, "unexpected status");
         response
     }
-    fn hook(&self, manifest: &str, kind: &str, mut input: Value) {
+    fn hook(&self, manifest: &str, kind: &str, input: Value) {
+        self.hook_with_files(manifest, kind, input, true);
+    }
+
+    fn hook_with_files(&self, manifest: &str, kind: &str, mut input: Value, files: bool) {
         let plugin: Value = serde_json::from_str(manifest).unwrap();
         let hook = &plugin["hooks"][kind][0]["hooks"][0];
         assert_eq!(hook["type"], "command", "expected shell hook");
@@ -124,7 +128,7 @@ impl Fixture {
             .env("BIRDSONG_HOME", self.root.join("home"))
             .env_remove("BIRDSONG_REMOTE")
             .env_remove("CARGO_TARGET_DIR")
-            .env("BIRDSONG_FILES", "1")
+            .env("BIRDSONG_FILES", if files { "1" } else { "0" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1788,4 +1792,53 @@ fn linked_git_worktrees_surface_cross_worktree_overlaps_and_separate_index_locks
     assert_eq!(locks["locks"].as_array().unwrap().len(), 1);
     assert_eq!(locks["locks"][0]["kind"], "git_index");
     assert_eq!(locks["locks"][0]["origin"], "git_probe");
+}
+
+#[test]
+fn current_and_recent_activity_reach_watch_and_subscriptions_without_file_sharing() {
+    let mut f = Fixture::new();
+    f.start();
+    let live = Live::open(&f, &["subscribe", "--events", "presence,attention"]);
+    assert_eq!(live.next()["events"], json!([]));
+    let send = |event, name| {
+        f.hook_with_files(
+            CODEX,
+            event,
+            json!({"tool_name":name,"tool_input":{"command":"sensitive command"}}),
+            false,
+        );
+    };
+    let display = |view| {
+        let out = f
+            .command()
+            .args([view, "--color", "never"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("sensitive"));
+        text
+    };
+    send("PreToolUse", "exec_command");
+    let event = live.next();
+    assert_eq!(event["events"][0]["state"]["tool"], "shell");
+    assert!(!event.to_string().contains("sensitive"));
+    assert!(display("who").contains("running shell"));
+    send("PermissionRequest", "exec_command");
+    assert_eq!(live.next()["events"][1]["tool"], "shell");
+    assert!(display("attention").contains("awaiting permission · shell command"));
+    send("PostToolUse", "exec_command");
+    let finished = live.next();
+    assert_eq!(finished["events"][0]["state"]["last_tool"], "shell");
+    assert_eq!(finished["events"][1]["phase"], Value::Null);
+    let watch = f.query(&["watch", "--count", "1"]);
+    let row = &watch["sessions"][0];
+    assert_eq!(row["phase"], "working");
+    assert_eq!(row["files_enabled"], false);
+    assert_eq!(row["last_tool"]["tool"], "shell");
+    assert!(row["last_tool"]["age_ms"].is_u64());
+    send("Stop", "ignored");
+    assert!(display("who").contains("last  shell command"));
+    send("UserPromptSubmit", "ignored");
+    assert!(!display("who").contains("shell command"));
 }

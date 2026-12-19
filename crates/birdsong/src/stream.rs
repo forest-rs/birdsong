@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::event::{Phase, Session, Workspace};
+use crate::event::{Phase, Session, Tool, Workspace};
 use crate::ipc::Remote;
 use crate::model::{ActiveLock, Batch, Row};
 use crate::probe::{LockId, LockKind, ObservationOrigin};
@@ -78,6 +78,9 @@ pub(crate) fn watch(
                 if let Some(phase_age) = row.phase_age_ms.as_mut() {
                     *phase_age = phase_age.saturating_add(elapsed);
                 }
+                if let Some(last) = &mut row.last_tool {
+                    last.age_ms = last.age_ms.saturating_add(elapsed);
+                }
                 row.expires_in_ms = row.expires_in_ms.saturating_sub(elapsed);
                 for edit in &mut row.recent_edits {
                     edit.age_ms = edit.age_ms.saturating_add(elapsed);
@@ -123,6 +126,10 @@ pub(crate) enum Family {
 #[derive(Debug, PartialEq, Clone, Serialize)]
 struct Presence {
     phase: Phase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<Tool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_tool: Option<Tool>,
     files_enabled: bool,
     files: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -130,8 +137,9 @@ struct Presence {
 }
 
 impl Presence {
-    fn attention(&self) -> Option<Phase> {
-        matches!(self.phase, Phase::PermissionRequested | Phase::Failed).then_some(self.phase)
+    fn attention(&self) -> Option<(Phase, Option<Tool>)> {
+        matches!(self.phase, Phase::PermissionRequested | Phase::Failed)
+            .then_some((self.phase, self.tool))
     }
 
     fn all_files(&self) -> BTreeSet<String> {
@@ -151,6 +159,8 @@ enum Notice {
         workspace: Workspace,
         session: Session,
         phase: Option<Phase>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<Tool>,
     },
     Conflict {
         workspace: Workspace,
@@ -197,6 +207,8 @@ impl Projection {
             let state = (file.is_none() || !files.is_empty() || !pending_files.is_empty())
                 .then_some(Presence {
                     phase: row.phase,
+                    tool: row.tool,
+                    last_tool: row.last_tool.map(|last| last.tool),
                     files_enabled: row.files_enabled,
                     files,
                     pending_files,
@@ -216,12 +228,13 @@ impl Projection {
                     state: new.clone(),
                 });
             }
-            let phase = new.as_ref().and_then(Presence::attention);
-            if families.contains(&Family::Attention) && old.and_then(Presence::attention) != phase {
+            let alert = new.as_ref().and_then(Presence::attention);
+            if families.contains(&Family::Attention) && old.and_then(Presence::attention) != alert {
                 notices.push(Notice::Attention {
                     workspace: workspace.clone(),
                     session: session.clone(),
-                    phase,
+                    phase: alert.map(|(phase, _)| phase),
+                    tool: alert.and_then(|(_, tool)| tool),
                 });
             }
             if families.contains(&Family::Conflicts) {
@@ -331,7 +344,11 @@ impl Frame {
                         let detail = state.as_ref().map_or_else(
                             || "left scope".into(),
                             |s| {
-                                let mut label = s.phase.label().to_owned();
+                                let mut label = crate::ui::activity(s.phase, s.tool);
+                                if let Some(last) = s.last_tool {
+                                    label.push_str("  ·  last ");
+                                    label.push_str(last.label());
+                                }
                                 for file in &s.pending_files {
                                     label.push_str("  ·  intent ");
                                     label.push_str(file);
@@ -349,6 +366,7 @@ impl Frame {
                         workspace,
                         session,
                         phase,
+                        tool,
                     } => (
                         workspace,
                         if phase.is_some() {
@@ -357,7 +375,10 @@ impl Frame {
                             palette.good()
                         },
                         actor(session),
-                        phase.map_or("attention cleared", Phase::label).to_owned(),
+                        phase.map_or_else(
+                            || "attention cleared".to_owned(),
+                            |p| crate::ui::activity(p, *tool),
+                        ),
                     ),
                     Notice::Conflict {
                         workspace,

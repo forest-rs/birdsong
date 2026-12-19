@@ -76,6 +76,10 @@ In Antigravity, the installed plugin in `~/.gemini/config/plugins/birdsong`
 can be reviewed in Customizations.
 Make sure `birdsong` is on the PATH inherited by each agent.
 
+The roster shows activity such as running a shell command, searching files,
+or waiting for permission. After a tool finishes, its category and age stay
+visible while the agent works or goes idle. No command text is shared.
+
 **Filenames are opt-in.** Set `BIRDSONG_FILES=1` in the environment that
 starts an agent to include checkout-relative paths for supported edits.
 Shell commands are never parsed to infer edits.

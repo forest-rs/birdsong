@@ -164,6 +164,7 @@ fn capacity_rejection_keeps_the_current_session_and_existing_entries() {
     let initial = signal(Host::Claude, "SessionStart", true);
     for n in 0..4096 {
         let mut event = Event {
+            tool: None,
             session: initial.session.clone(),
             workspace: initial.workspace.clone(),
             phase: initial.phase,
@@ -1002,4 +1003,62 @@ fn independent_targets_expire_and_clear_independently_across_refreshes() {
         .observe(sample(vec![cargo_reading(false)]), 20_001)
         .unwrap();
     assert_eq!(store.status(20_001).locks, 0);
+}
+
+#[test]
+fn tools_are_categories_even_with_file_sharing_off() {
+    for (host, name, category) in [
+        (Host::Codex, "exec_command", "shell"),
+        (Host::Codex, "apply_patch", "edit"),
+        (Host::Claude, "Bash", "shell"),
+        (Host::Claude, "Grep", "search"),
+        (Host::Claude, "mcp__private_name__op", "integration"),
+        (Host::Claude, "private_tool", "other"),
+        (Host::Antigravity, "run_command", "shell"),
+        (Host::Antigravity, "view_file", "read"),
+    ] {
+        let cwd = env!("CARGO_MANIFEST_DIR");
+        let input = if host == Host::Antigravity {
+            json!({"conversationId":"private_id","cwd":cwd,"hookEventName":"PostToolUse",
+                "toolCall":{"name":name,"args":{"CommandLine":"private_command"}}})
+        } else {
+            json!({"session_id":"private_id","cwd":cwd,"hook_event_name":"PostToolUse",
+                "tool_name":name,"tool_input":{"command":"private_command","file_path":"private_file.rs"}})
+        };
+        let event =
+            event::normalize(&Identity::TEST, host, input.to_string().as_bytes(), false).unwrap();
+        let payload = serde_json::to_value(event).unwrap();
+        assert_eq!(payload["tool"], category);
+        assert_eq!(payload["edits"], json!([]));
+        assert!(!payload.to_string().contains("private_"));
+    }
+}
+
+#[test]
+fn last_tool_ages_from_completion_and_never_leaks_into_another_turn_or_checkout() {
+    for moved in [false, true] {
+        let mut store = Collector::new(5000, 1000);
+        store
+            .apply(signal(Host::Claude, "PostToolUse", false), 10)
+            .unwrap();
+        store
+            .apply(signal(Host::Claude, "Stop", false), 50)
+            .unwrap();
+        let row = &store.rows(None, 90)[0];
+        assert_eq!(row.phase, Phase::Idle);
+        assert_eq!(row.age_ms, 40);
+        assert_eq!(row.last_tool.unwrap().age_ms, 80);
+        assert_eq!(row.last_tool.unwrap().tool, event::Tool::Edit);
+        let mut next = signal(
+            Host::Claude,
+            if moved { "Stop" } else { "UserPromptSubmit" },
+            false,
+        );
+        if moved {
+            next.workspace.id = "0123456789abcdef".into();
+        }
+        store.apply(next, 100).unwrap();
+        let row = &store.rows(None, 110)[0];
+        assert!(row.tool.is_none() && row.last_tool.is_none());
+    }
 }
