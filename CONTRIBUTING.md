@@ -53,10 +53,13 @@ user-visible changes in the [repository changelog](CHANGELOG.md).
 
 ## Release archives
 
-Run `./scripts/package.sh` from a clean checkout to build and test the native
-archive under `target/dist/`. The CLI version must have a dated section in
+Run `./scripts/package.sh --check` to test packaging in a temporary directory.
+Run `./scripts/package.sh` from a clean checkout (Git Bash on Windows)
+to build and smoke-test the LAN-enabled archive under `target/dist/`.
+Windows ships a network client. Test the pinned client with
+`cargo test --locked --features lan --test lan_client`. The CLI version must have a dated section in
 the root changelog. Run the **Release archives** workflow on the same commit
-as green CI. Download the four artifacts and verify the version and target
+as green CI. Download the five artifacts and verify the version and target
 of each archive before publishing them with a SHA-256 checksum file under
 one `vX.Y.Z` tag. The workflow only builds artifacts. It never publishes.
 

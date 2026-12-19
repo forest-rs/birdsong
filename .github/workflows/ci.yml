@@ -37,8 +37,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked --features lan
-      - run: cargo run --locked --features lan -- --help
+      - run: cargo test --locked --features lan --test lan_client
+      - name: Build and smoke-test the Windows client archive
+        shell: bash
+        run: ./scripts/package.sh --check
 
   hygiene:
     runs-on: ubuntu-latest

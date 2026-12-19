@@ -24,6 +24,8 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 ### Changed
 
+- Build release archives with LAN support, including an x86-64 Windows client.
+  Network listening and discovery remain opt-in.
 - Replicate watches with `ruthere_wire` on both transports. Restart the
   collector when upgrading. Repeated reports advance the sequence while
   unchanged attention and conflict alerts stay quiet.

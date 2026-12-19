@@ -1,6 +1,6 @@
 # Birdsong
 
-See what coding agents have been doing in a local checkout. Birdsong collects
+See which coding agents need attention and where their edits overlap. Birdsong collects
 activity from Codex, Claude Code, Antigravity and [other coding harnesses](docs/report.md),
 shows a live terminal roster and lets agents query the same observations as JSON.
 
@@ -14,10 +14,11 @@ forest  62cd25f4
       shared  src/lib.rs  (3s ago)
 ```
 
-**Working across machines?** This branch adds an optional
-[WebTransport client and collector](docs/lan.md) for trusted devices,
-including a Windows client and opt-in mDNS discovery. The instructions
-below cover the local release.
+**Using multiple machines?** Build this checkout with `--features lan`
+to [connect trusted devices](docs/lan.md) over WebTransport. A Mac or Linux
+machine can host the roster. Windows can join as a client. Discovery via
+mDNS is optional. Released 0.1.0 builds are local only and include Codex
+and Claude Code support. For Antigravity, use this checkout.
 
 ## Install on macOS or Linux
 
@@ -72,7 +73,7 @@ Start a new session. In [Codex](https://learn.chatgpt.com/docs/hooks),
 review and trust the Birdsong hooks in `/hooks`. In
 [Claude Code](https://code.claude.com/docs/en/hooks), check `/hooks`.
 In Antigravity, the installed plugin in `~/.gemini/config/plugins/birdsong`
-can be reviewed in Customizations. Antigravity support currently requires a build and plugin source from this checkout.
+can be reviewed in Customizations.
 Make sure `birdsong` is on the PATH inherited by each agent.
 
 **Filenames are opt-in.** Set `BIRDSONG_FILES=1` in the environment that

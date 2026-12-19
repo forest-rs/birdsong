@@ -2,7 +2,10 @@
 
 Build this branch with `cargo build --locked --features lan`. Run the
 resulting `target/debug/birdsong` (on Windows, `birdsong.exe`). The released
-0.1.0 binaries are local only. The default build still uses a Unix socket.
+0.1.0 binaries are local only. The default Cargo build still uses a Unix socket.
+New release archives include the LAN feature on macOS, Linux and x86-64
+Windows. Extract the archive and add its `bin` directory to PATH. Only
+macOS and Linux can host the collector.
 
 ## Start the collector on macOS or Linux
 
