@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::collector::Row;
 use crate::event::{Phase, Session, Workspace};
-use crate::feed::Batch;
 use crate::ipc::Remote;
+use crate::model::Batch;
+use crate::model::Row;
 use crate::ui::Output;
 use crate::view::{Roster, View};
 use crate::{Result, emit, show};
@@ -327,13 +327,18 @@ pub(crate) fn subscribe(
         let Some(batch) = remote.next()? else {
             continue;
         };
+        let baseline = batch.baseline;
+        if baseline {
+            // Restarts can reset the collector sequence and the whole roster.
+            state = Projection::default();
+        }
         let sequence = batch.sequence;
         let events = state.apply(batch, file.as_deref(), &families);
-        if sent > 0 && events.is_empty() {
+        if !baseline && events.is_empty() {
             continue;
         }
         Frame {
-            kind: if sent == 0 { "baseline" } else { "delta" },
+            kind: if baseline { "baseline" } else { "delta" },
             sequence,
             events,
         }

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 const CLI: &str = env!("CARGO_BIN_EXE_birdsong");
 const CODEX: &str = include_str!("../../../plugins/codex/birdsong/hooks/hooks.json");
 const CLAUDE: &str = include_str!("../../../plugins/claude/birdsong/hooks/hooks.json");
+const ANTIGRAVITY: &str = include_str!("../../../plugins/antigravity/birdsong/hooks.json");
 
 struct Fixture {
     root: PathBuf,
@@ -44,7 +45,8 @@ impl Fixture {
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(CLI);
-        cmd.env("BIRDSONG_HOME", self.root.join("home"))
+        cmd.env_remove("BIRDSONG_REMOTE")
+            .env("BIRDSONG_HOME", self.root.join("home"))
             .current_dir(&self.root);
         cmd
     }
@@ -119,6 +121,46 @@ impl Fixture {
             .arg(hook["command"].as_str().unwrap())
             .env("PATH", Path::new(CLI).parent().unwrap())
             .env("BIRDSONG_HOME", self.root.join("home"))
+            .env_remove("BIRDSONG_REMOTE")
+            .env_remove("BIRDSONG_REMOTE")
+            .env("BIRDSONG_FILES", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        proc.stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = proc.wait_with_output().unwrap();
+        assert!(output.status.success(), "host must keep working");
+        assert_eq!(output.stdout, b"{}\n", "hooks must return neutral JSON");
+        assert!(
+            output.stderr.is_empty(),
+            "no diagnostics should reach the agent"
+        );
+    }
+    fn antigravity_hook(&self, kind: &str, mut input: Value) {
+        let plugin: Value = serde_json::from_str(ANTIGRAVITY).unwrap();
+        let event = &plugin["birdsong"][kind][0];
+        let hook = if matches!(kind, "PreToolUse" | "PostToolUse") {
+            assert!(event["matcher"].is_string(), "expected tool matcher");
+            &event["hooks"][0]
+        } else {
+            event
+        };
+        assert_eq!(hook["type"], "command", "expected shell hook");
+        input["conversationId"] = json!("same-id");
+        input["cwd"] = json!(self.root);
+        input["hookEventName"] = json!(kind);
+        let mut proc = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(hook["command"].as_str().unwrap())
+            .env("PATH", Path::new(CLI).parent().unwrap())
+            .env("BIRDSONG_HOME", self.root.join("home"))
+            .env_remove("BIRDSONG_REMOTE")
             .env("BIRDSONG_FILES", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -337,6 +379,8 @@ fn combined_watch_serves_clients_and_only_filters_its_display() {
             "1",
             "--lease-secs",
             "30",
+            "--approval-secs",
+            "600",
             "--edit-secs",
             "20",
         ])
@@ -365,6 +409,7 @@ fn combined_watch_serves_clients_and_only_filters_its_display() {
     assert_eq!(sample(), f.query(&["watch", "--count", "1"]));
     let status = f.query(&["status"]);
     assert_eq!(status["lease_ms"], 30000);
+    assert_eq!(status["approval_lease_ms"], 600_000);
     assert_eq!(status["edit_window_ms"], 20000);
     let busy = f
         .command()
@@ -601,6 +646,7 @@ echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"versio
     let render = |args: &[&str]| {
         let output = f
             .command()
+            .env("HOME", &f.root)
             .env("PATH", &f.root)
             .args(args)
             .output()
@@ -643,6 +689,7 @@ fn host_packages_agree_on_skills_and_shared_hook_behavior() {
     };
     let skill = "skills/roster/SKILL.md";
     assert_eq!(read("codex", skill), read("claude", skill));
+    assert_eq!(read("codex", skill), read("antigravity", skill));
     let hooks = |host: &str, extras: &[&str]| {
         let normalized = read(host, "hooks/hooks.json")
             .replace(&format!("birdsong hook {host} "), "birdsong hook HOST ");
@@ -661,10 +708,27 @@ fn host_packages_agree_on_skills_and_shared_hook_behavior() {
         )
     );
 
+    // Antigravity requires root-level hooks.json with flat lifecycle hooks and
+    // matcher-grouped tool hooks.
+    let agy_hooks: Value = serde_json::from_str(&read("antigravity", "hooks.json")).unwrap();
+    let agy_spec = agy_hooks["birdsong"].as_object().unwrap();
+    for flat in ["SessionStart", "PreInvocation", "Stop"] {
+        let cmd = agy_spec[flat][0]["command"].as_str().unwrap();
+        assert!(cmd.starts_with("birdsong hook antigravity "));
+    }
+    for grouped in ["PreToolUse", "PostToolUse"] {
+        assert_eq!(agy_spec[grouped][0]["matcher"], "*");
+        let cmd = agy_spec[grouped][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.starts_with("birdsong hook antigravity "));
+    }
+
     // Hosts cache updates independently. A hook-only fix can bump one patch.
     for (host, path) in [
         ("codex", "plugin.json"),
         ("claude", ".claude-plugin/plugin.json"),
+        ("antigravity", "plugin.json"),
     ] {
         let manifest: Value = serde_json::from_str(&read(host, path)).unwrap();
         let (line, patch) = manifest["version"]
@@ -691,8 +755,11 @@ struct Live {
 
 impl Live {
     fn open(f: &Fixture, args: &[&str]) -> Self {
-        let mut child = f
-            .command()
+        Self::from_command(f.command(), args)
+    }
+
+    fn from_command(mut command: Command, args: &[&str]) -> Self {
+        let mut child = command
             .args(args)
             .args(["--json", "--color", "always"])
             .stdout(Stdio::piped())
@@ -712,9 +779,13 @@ impl Live {
     }
 
     fn next(&self) -> Value {
+        self.next_with_timeout(6)
+    }
+
+    fn next_with_timeout(&self, seconds: u64) -> Value {
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(6))
+            .recv_timeout(Duration::from_secs(seconds))
             .expect("missing stream frame");
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["version"], 1, "stream schema changed");
@@ -792,14 +863,16 @@ fn streaming_connections_leave_workers_available_and_stop_on_disconnect() {
         writeln!(
             socket,
             "{}",
-            json!({"version":1,"payload":{"Subscribe":null}})
+            json!({"version":1,"payload":{"Watch":{"Subscribe":{"scope":"All","generation":1}}}})
         )
         .unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["payload"]["Update"]["rows"], json!([]));
+        let baseline = &response["payload"]["Update"]["event"]["Baseline"];
+        assert_eq!(baseline["generation"], 1);
+        assert_eq!(baseline["snapshots"], json!([]));
         streams.push(reader);
     }
     assert_eq!(streams.len(), 17);
@@ -879,4 +952,404 @@ fn pre_subscription_collectors_get_an_actionable_upgrade_diagnostic() {
             .contains("restart")
     );
     worker.join().unwrap();
+}
+
+#[cfg(feature = "lan")]
+mod lan {
+    use super::*;
+
+    struct Pair {
+        f: Fixture,
+        address: String,
+        pin: String,
+        client: PathBuf,
+    }
+
+    impl Pair {
+        fn start() -> Self {
+            Self::serve(&[])
+        }
+
+        fn serve(extra: &[&str]) -> Self {
+            let mut f = Fixture::new();
+            let (address, pin) = Self::listen(&mut f, "127.0.0.1:0", extra);
+            let client = f.root.join("client");
+            fs::create_dir(&client).unwrap();
+            fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::copy(f.root.join("home/lan.key"), client.join("lan.key")).unwrap();
+            Self {
+                f,
+                address,
+                pin,
+                client,
+            }
+        }
+
+        fn listen(f: &mut Fixture, bind: &str, extra: &[&str]) -> (String, String) {
+            let server = f
+                .command()
+                .args(["serve", "--listen", bind])
+                .args(extra)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            f.server = Some(server);
+            let stderr = f.server.as_mut().unwrap().stderr.take().unwrap();
+            let mut lines = BufReader::new(stderr).lines();
+            let line = lines.next().unwrap().unwrap();
+            let (address, pin) = line
+                .strip_prefix("WebTransport ")
+                .unwrap()
+                .split_once("  BIRDSONG_PIN=")
+                .unwrap();
+            if extra.contains(&"--watch") {
+                let stdout = f.server.as_mut().unwrap().stdout.as_mut().unwrap();
+                let first = BufReader::new(stdout).lines().next().unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&first).unwrap()["data"]["sessions"],
+                    json!([]),
+                    "combined collector should start with an empty roster"
+                );
+            } else {
+                assert!(
+                    lines.next().unwrap().unwrap().contains("Listening"),
+                    "local socket did not start"
+                );
+            }
+            (address.to_owned(), pin.to_owned())
+        }
+
+        fn restart(&mut self) {
+            self.f.stop();
+            let (address, pin) = Self::listen(&mut self.f, &self.address, &[]);
+            assert_eq!(address, self.address, "collector changed addresses");
+            assert_eq!(
+                pin, self.pin,
+                "collector changed its certificate on restart"
+            );
+        }
+
+        fn remote(&self, device: &str) -> Command {
+            let mut cmd = self.f.command();
+            cmd.env("BIRDSONG_HOME", &self.client)
+                .env("BIRDSONG_REMOTE", &self.address)
+                .env("BIRDSONG_PIN", &self.pin)
+                .env("BIRDSONG_DEVICE", device);
+            cmd
+        }
+
+        fn report(&self, device: &str, phase: &str) {
+            let mut child = self
+                .remote(device)
+                .args(["report", "pi"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(
+                child.stdin.take().unwrap(),
+                &json!({"version":1, "session_id":"same", "cwd":self.f.root, "phase":phase}),
+            )
+            .unwrap();
+            assert!(child.wait().unwrap().success(), "remote report failed");
+        }
+    }
+
+    #[test]
+    fn finite_collector_exits_with_an_idle_network_subscriber() {
+        // Count the initial roster and one local update. A count of one
+        // would let the collector exit before the network watch connects.
+        let mut pair = Pair::serve(&["--watch", "--json", "--count", "2", "--interval", "3600"]);
+        let remote = Live::from_command(pair.remote("pc"), &["subscribe", "--repo", "."]);
+        assert_eq!(remote.next()["kind"], "baseline");
+        // The remote device has a different workspace key, so its read stays idle.
+        let start = Instant::now();
+        pair.f.hook(CODEX, "SessionStart", json!({}));
+        let server = pair.f.server.as_mut().unwrap();
+        let exit = loop {
+            if let Some(exit) = server.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "collector did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(exit.success(), "{exit}");
+        assert!(!pair.f.root.join("home/collector.sock").exists());
+        drop(remote);
+    }
+
+    #[test]
+    fn paired_clients_and_local_hooks_share_one_live_roster() {
+        let pair = Pair::start();
+        let live = Live::from_command(pair.remote("pc"), &["subscribe", "--events", "attention"]);
+        assert_eq!(live.next()["events"], json!([]));
+        pair.f.hook(CODEX, "PermissionRequest", json!({}));
+        assert_eq!(live.next()["events"][0]["phase"], "permission_requested");
+        pair.report("pc", "permission_requested");
+        let event = live.next();
+        assert!(
+            event["events"][0]["workspace"]["name"]
+                .as_str()
+                .unwrap()
+                .ends_with(" @ pc")
+        );
+        pair.report("other", "working");
+        let all = pair.f.query(&["who"]);
+        assert_eq!(all["sessions"].as_array().unwrap().len(), 3);
+        let result = pair
+            .remote("pc")
+            .args(["watch", "--repo", ".", "--count", "1", "--json"])
+            .output()
+            .unwrap();
+        let view: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(view["data"]["sessions"].as_array().unwrap().len(), 1);
+        assert!(
+            view["data"]["sessions"][0]["expires_in_ms"]
+                .as_u64()
+                .unwrap()
+                > 300_000
+        );
+        pair.report("pc", "ended");
+        assert!(live.next()["events"][0]["phase"].is_null());
+        assert_eq!(pair.f.query(&["status"])["sessions"], 2);
+        assert!(!pair.client.join("identity.key").exists());
+    }
+
+    #[test]
+    #[ignore = "requires multicast on loopback"]
+    fn discovered_service_has_the_same_pinned_watch_as_an_explicit_address() {
+        let name = format!("bs-test-{}", std::process::id());
+        let pair = Pair::serve(&["--advertise", &name]);
+        let found = pair.f.query(&["discover", "--timeout-ms", "2500"]);
+        assert_eq!(found[&name], json!([pair.address]));
+        pair.f.hook(CODEX, "PermissionRequest", json!({}));
+        let read = |remote: &str| {
+            let result = pair
+                .remote("pc")
+                .env("BIRDSONG_REMOTE", remote)
+                .args([
+                    "subscribe",
+                    "--events",
+                    "attention",
+                    "--count",
+                    "1",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        };
+        let baseline = read(&format!("@{name}"));
+        assert_eq!(
+            baseline["data"]["events"][0]["phase"],
+            "permission_requested"
+        );
+        assert_eq!(baseline, read(&pair.address));
+    }
+
+    #[test]
+    fn collector_reuses_private_tls_identity_and_rejects_corruption() {
+        let mut pair = Pair::start();
+        let file = pair.f.root.join("home/lan-identity.pem");
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!pair.client.join("lan-identity.pem").exists());
+        pair.restart();
+        pair.report("pc", "working");
+        assert_eq!(pair.f.query(&["status"])["sessions"], 1);
+        pair.f.stop();
+        fs::write(&file, "broken").unwrap();
+        let result = pair
+            .f
+            .command()
+            .args([
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--watch",
+                "--count",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let err: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(err["error"]["code"], "identity_key");
+        assert_eq!(fs::read(file).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn remote_readers_replace_old_state_even_on_an_empty_restart() {
+        let mut pair = Pair::start();
+        pair.report("pc", "permission_requested");
+        let attention = Live::from_command(
+            pair.remote("pc"),
+            &["subscribe", "--repo", ".", "--events", "attention"],
+        );
+        let roster = Live::from_command(
+            pair.remote("pc"),
+            &["watch", "--repo", ".", "--interval", "3600"],
+        );
+        assert_eq!(
+            attention.next()["events"][0]["phase"],
+            "permission_requested"
+        );
+        assert_eq!(roster.next()["sessions"].as_array().unwrap().len(), 1);
+
+        pair.restart();
+        assert_eq!(
+            attention.next_with_timeout(15),
+            json!({"kind":"baseline","sequence":0,"events":[]})
+        );
+        assert_eq!(roster.next_with_timeout(15)["sessions"], json!([]));
+
+        pair.report("other", "permission_requested");
+        pair.report("pc", "permission_requested");
+        let delta = attention.next();
+        assert_eq!(delta["kind"], "delta");
+        assert_eq!(delta["events"][0]["phase"], "permission_requested");
+        assert!(
+            delta["events"][0]["workspace"]["name"]
+                .as_str()
+                .unwrap()
+                .ends_with(" @ pc")
+        );
+        assert_eq!(roster.next()["sessions"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wrong_pin_or_key_cannot_query_the_collector() {
+        let pair = Pair::start();
+        let result = pair
+            .remote("pc")
+            .env("BIRDSONG_PIN", vec!["00"; 32].join(":"))
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        fs::write(pair.client.join("lan.key"), [7; 32]).unwrap();
+        let result = pair
+            .remote("pc")
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "verification_failed", "{error}");
+    }
+}
+
+#[test]
+fn antigravity_plugin_lifecycle_and_hooks_work_end_to_end() {
+    let mut f = Fixture::new();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = f.root.join("user-home");
+    fs::create_dir(&home).unwrap();
+    symlink(CLI, f.root.join("birdsong")).unwrap();
+
+    // Hook returns neutral JSON even before the collector is running.
+    f.antigravity_hook("SessionStart", json!({}));
+
+    let run_cli = |f: &Fixture, args: &[&str], ok: bool| -> Value {
+        let output = f
+            .command()
+            .env("HOME", &home)
+            .env("PATH", &f.root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok, "{output:?}");
+        let bytes = if ok { output.stdout } else { output.stderr };
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    // Without ~/.gemini/config, Antigravity reports host_missing.
+    let listed = run_cli(&f, &["plugins", "list"], true);
+    assert_eq!(listed["data"]["plugins"][2]["host"], "antigravity");
+    assert_eq!(listed["data"]["plugins"][2]["state"], "host_missing");
+
+    // Create ~/.gemini/config and install the bundle from the checkout.
+    let agy_config = home.join(".gemini/config");
+    fs::create_dir_all(&agy_config).unwrap();
+    let installed = run_cli(
+        &f,
+        &["install", "antigravity", "--source", repo.to_str().unwrap()],
+        true,
+    );
+    assert_eq!(installed["data"]["plugins"][0]["state"], "enabled");
+    let dest = agy_config.join("plugins/birdsong");
+    assert!(dest.join("plugin.json").is_file());
+    assert!(dest.join("hooks.json").is_file());
+    assert!(dest.join("skills/roster/SKILL.md").is_file());
+    assert!(!agy_config.join("config.json").exists());
+
+    // Start the collector and exercise real Antigravity hooks + doctor.
+    f.start();
+    f.antigravity_hook(
+        "PostToolUse",
+        json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": f.root.join("src/lib.rs") }
+            }
+        }),
+    );
+    f.hook(
+        CLAUDE,
+        "PostToolUse",
+        json!({"tool_name":"Edit","tool_input":{"file_path":f.root.join("src/lib.rs")}}),
+    );
+    let conflicts = f.query(&["conflicts", "--repo", "."]);
+    assert_eq!(conflicts["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(conflicts["conflicts"][0]["file"], "src/lib.rs");
+
+    let doc = run_cli(&f, &["doctor"], true);
+    assert_eq!(doc["data"]["plugins"][2]["state"], "enabled");
+    assert_eq!(doc["data"]["plugins"][2]["recent_sessions"], 1);
+
+    // Failed tool call appears in attention; normal Stop clears it.
+    f.antigravity_hook(
+        "PostToolUse",
+        json!({
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "cargo test" } },
+            "error": "exit status 1"
+        }),
+    );
+    assert_eq!(
+        f.query(&["attention"])["sessions"][0]["session"]["host"],
+        "antigravity"
+    );
+    f.antigravity_hook("Stop", json!({"terminationReason": "NO_TOOL_CALL"}));
+    assert_eq!(f.query(&["attention"])["sessions"], json!([]));
+
+    // Respect user disabled preference in config.json without modifying it.
+    let config_bytes = br#"{"plugins":{"birdsong":{"enabled":false}}}"#;
+    fs::write(agy_config.join("config.json"), config_bytes).unwrap();
+    let disabled = run_cli(&f, &["plugins", "list"], true);
+    assert_eq!(disabled["data"]["plugins"][2]["state"], "disabled");
+    let reinstalled = run_cli(
+        &f,
+        &["install", "antigravity", "--source", repo.to_str().unwrap()],
+        true,
+    );
+    assert_eq!(reinstalled["data"]["plugins"][0]["state"], "disabled");
+    assert_eq!(
+        fs::read(agy_config.join("config.json")).unwrap(),
+        config_bytes
+    );
+
+    // Uninstall removes only the plugin directory and preserves config.json.
+    let removed = run_cli(&f, &["uninstall", "antigravity"], true);
+    assert_eq!(removed["data"]["plugins"][0]["state"], "absent");
+    assert!(!dest.exists());
+    assert_eq!(
+        fs::read(agy_config.join("config.json")).unwrap(),
+        config_bytes
+    );
 }

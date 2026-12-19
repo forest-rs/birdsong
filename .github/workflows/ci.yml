@@ -27,6 +27,20 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - run: cargo test --workspace --all-features --locked
       - run: ./scripts/demo.sh
+      - name: Check the Go attention consumer
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        working-directory: examples/go-attention
+        run: go test main.go main_test.go
+
+  windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --features lan --test lan_client
+      - name: Build and smoke-test the Windows client archive
+        shell: bash
+        run: ./scripts/package.sh --check
 
   hygiene:
     runs-on: ubuntu-latest

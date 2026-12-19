@@ -38,8 +38,8 @@ missing CLI, timeout or offline collector never blocks work.
 
 Use a stable host name such as `opencode`, `pi` or `my-team.agent`.
 Names match `[a-z][a-z0-9._-]{0,63}` in full. They appear verbatim in
-`session.host` in JSON. Host names are self-reported. The names `codex`
-and `claude` share identity with the corresponding built-in hooks.
+`session.host` in JSON. Host names are self-reported. The names `codex`,
+`claude` and `antigravity` share identity with the corresponding built-in hooks.
 
 ```json
 {
@@ -94,8 +94,8 @@ observations for that actor. Changing workspaces also clears them.
 Success exits with code 0 and is silent by default. With `--json`, stdout
 carries the versioned success envelope. Its `data` contains `session`
 (local handles), `phase`, `edits` (accepted path count), `removed` (retracted
-entry count) and `sequence` (collector sequence). A refresh can leave the
-sequence unchanged.
+entry count) and `sequence` (collector sequence). A repeated observation advances the sequence so replicas can
+update their clocks. Consumers should compare phases before notifying users.
 
 On failure, `--json` writes the error envelope to stderr. Exit code 2
 indicates CLI usage errors. Exit code 1 indicates a rejected report or a

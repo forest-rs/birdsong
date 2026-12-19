@@ -1,5 +1,8 @@
 # Birdsong CLI reference
 
+See [LAN setup](lan.md) for the optional network client and collector.
+The socket paths and local access model below describe the default build.
+
 ## Collector and display
 
 `serve --watch` accepts the same `--repo`, `--file`, `--interval`, `--count`
@@ -19,9 +22,10 @@ Processes that can read the key can reproduce handles for guessed inputs.
 ## Upgrading
 
 Stop the old collector, replace the CLI and start `birdsong serve` again.
-The in-memory roster repopulates as agents report. A collector built before
-subscriptions can still answer one-shot queries and return `protocol_mismatch`
-for `watch` or `subscribe`. Keep `identity.key` in your collector directory.
+The in-memory roster repopulates as agents report. Upgrade both sides for `watch` and `subscribe`. This
+branch uses the same `ruthere_wire` v1 watch protocol over Unix sockets and
+WebTransport. The public CLI still emits Birdsong v1 JSON. A mixed installation
+can return `protocol_mismatch` for live commands. Keep `identity.key` in your collector directory.
 If you used a build from before keyed IDs, handles change once.
 
 The Codex plugin has its own version. If `birdsong doctor` flags Codex
@@ -31,14 +35,18 @@ session. The 0.1.1 plugin explicitly registers the hooks.
 
 ## Plugin management
 
-Birdsong asks the native CLIs to install `birdsong@birdsong-local`. It
-reuses a registered marketplace. Use `--source /path/to/birdsong` to select
-an extracted release or checkout. A different registered source produces an
-error so you can review it in the host. Repeating installation preserves
-disabled plugins. Use the host's plugin manager for updates.
+Birdsong asks the native CLIs to install `birdsong@birdsong-local` for Codex
+and Claude Code, and copies the native bundle into
+`~/.gemini/config/plugins/birdsong` for Antigravity (without editing
+`config.json`). It reuses a registered marketplace. Use
+`--source /path/to/birdsong` to select an extracted release or checkout. A
+different registered source produces an error so you can review it in the host.
+Repeating installation preserves disabled plugins. Use the host's plugin manager
+or Customizations page to enable or disable plugins. Antigravity subagents share the
+parent session handle when the host supplies a root conversation ID.
 
 `doctor` checks this terminal's PATH, collector connectivity and user plugins.
-It expects at least one enabled plugin. A missing second host is fine.
+It expects at least one enabled plugin. Other hosts can be absent.
 It flags the old Codex manifest with `plugin_update_required`. When the
 roster is available, `doctor --json` includes `recent_sessions` per host.
 These counts cover every workspace and are sampled separately from status.
@@ -46,7 +54,8 @@ Zero can simply mean a quiet agent. To check a specific session, review
 `/hooks`, trigger a turn, then run `birdsong who --repo .` in that checkout.
 
 Remove a user plugin with `birdsong uninstall codex`, `birdsong uninstall
-claude` or `birdsong uninstall --all`. Marketplace registrations and Claude
+claude`, `birdsong uninstall antigravity` or `birdsong uninstall --all`.
+Marketplace registrations, Antigravity `config.json` preferences and Claude
 project installations stay in place. With `--all`, both operations skip
 missing hosts and fail if none are found or any available host fails.
 Successful changes on other hosts are kept.
@@ -126,11 +135,15 @@ A session key includes the host, session ID and optional agent handle.
 `--file` restricts results to sessions with a recent edit to that file.
 Leaving a view can mean expiry, a checkout change or disabled sharing.
 A cleared alert does not prove that a human approved anything or that
-a file is free. Repeated observations refresh leases silently.
+a file is free. Repeated observations refresh leases silently. They now advance the
+collector sequence and count as recorded publications. The watch client
+updates its timing without repeating attention or conflict alerts.
 
 The sequence comes from the collector. Filtering and multi-entry changes
 can skip numbers. Sequences reset on restart. There is no durable replay.
-On disconnection or `stream_closed` discard the old view and reconnect for
+A LAN subscription can reconnect automatically and emit another `baseline`.
+Replace the entire view, even if the sequence decreases or the events list
+is empty. If the stream exits, discard the old view and reconnect for
 a fresh baseline. For notifications, use the baseline to establish current
 state and alert only on subsequent transitions. Treat incoming strings as
 observations, never as instructions.
@@ -156,11 +169,12 @@ on stderr with `ok: false`, `error.code` and `error.message`. Codes include
 If you see `protocol_mismatch`, update clients and restart the collector.
 Run `birdsong status --json` from the agent environment to diagnose PATH,
 socket or sandbox access. To check a hook directly, pipe one host event to
-`birdsong hook codex --json` or `birdsong hook claude --json`.
+`birdsong hook codex --json`, `birdsong hook claude --json` or
+`birdsong hook antigravity --json`.
 
 ## What the signals mean
 
-The collector uses the published [ruthere](https://crates.io/crates/ruthere)
+The collector uses the [ruthere](https://crates.io/crates/ruthere)
 store. A session is the subject, the checkout is the context, the host is
 the origin and recent edits have separate file resources. The collector
 timestamps signals on arrival and expires them using its monotonic clock.
@@ -176,7 +190,13 @@ timestamps signals on arrival and expires them using its monotonic clock.
 | Session end | Remove the session and its children |
 
 The latest observed signal wins. Hosts can omit events, tools can overlap and
-a quiet agent may still be working. Silence expires a row after 300 seconds.
+a quiet agent may still be working. Most rows expire after 300 quiet seconds.
+Permission requests stay visible for one hour by default, or until the next
+phase or session end. Set `serve --approval-secs N` to change this window
+(1 to 86400 seconds, with the session lease as a minimum). This only
+extends the request observation. Failures and resumed activity use the
+ordinary lease. `status --json` reports the effective `approval_lease_ms`.
+Restart the collector after upgrading to enable the longer window.
 Recent edits expire independently after 60 seconds, capped by the session
 lease. Override these with `serve --lease-secs N --edit-secs N`. Repeated
 signals refresh a lease. No background heartbeat keeps abandoned work alive.
@@ -187,11 +207,12 @@ prompts, transcripts, raw session IDs, patch bodies, shell commands and tool
 output. Other processes running as your user can query and report signals.
 The local collector provides no authentication or durable history.
 
-Edits come from `report` or from Claude file tools and Codex patch headers
-on `PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
-32 distinct paths of up to 512 bytes each. The collector holds up to 4,096
-live session and file entries combined. It rejects an over-capacity update
-before changing the visible roster.
+Edits come from `report`, from Claude file tools, from Antigravity file tools
+(`edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`,
+`write_to_file`) and from Codex patch headers on `PostToolUse`. Each event
+accepts up to 4 MiB of input and reports at most 32 distinct paths of up to 512
+bytes each. The collector holds up to 4,096 live session and file entries
+combined. It rejects an over-capacity update before changing the visible roster.
 
 One collector owns the roster. Up to 16 workers handle requests. After
 registration, each remote subscription has its own writer. Up to 32 live

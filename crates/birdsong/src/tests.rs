@@ -33,7 +33,21 @@ fn hook_allowlist_excludes_payload_and_paths_by_default() {
 }
 
 #[test]
-fn edit_window_is_independent_of_coalesced_heartbeats() {
+fn duplicate_edits_are_rejected_before_mutating_an_existing_session() {
+    let mut store = Collector::new(100, 30);
+    store
+        .apply(signal(Host::Claude, "SessionStart", true), 1)
+        .unwrap();
+    let mut update = signal(Host::Claude, "PostToolUse", true);
+    update.edits = vec!["a.rs".into(), "b.rs".into(), "a.rs".into()];
+    assert_eq!(store.apply(update, 5).unwrap_err().code, Code::InvalidInput);
+    assert_eq!(store.status(5).sequence, 1);
+    assert_eq!(store.next_expiry_ms(), Some(101));
+    assert_eq!(store.rows(None, 5)[0].phase, Phase::Ready);
+}
+
+#[test]
+fn edit_window_is_independent_of_sequenced_heartbeats() {
     let mut store = Collector::new(100, 30);
     let initial = store
         .apply(signal(Host::Claude, "PostToolUse", true), 10)
@@ -42,7 +56,7 @@ fn edit_window_is_independent_of_coalesced_heartbeats() {
     let refreshed = store
         .apply(signal(Host::Claude, "UserPromptSubmit", true), 31)
         .unwrap();
-    assert_eq!(initial.sequence, refreshed.sequence);
+    assert_eq!(initial.sequence + 1, refreshed.sequence);
     store.maintenance(40);
     let rows = store.rows(None, 40);
     assert_eq!(rows.len(), 1);
@@ -52,7 +66,7 @@ fn edit_window_is_independent_of_coalesced_heartbeats() {
     store.maintenance(131);
     assert_eq!(store.status(131).sessions, 0);
     assert_eq!(store.status(131).expired, 2);
-    assert_eq!(store.status(131).refreshed, 1);
+    assert_eq!(store.status(131).recorded, 3);
 }
 
 #[test]
@@ -309,7 +323,7 @@ fn external_reports_use_collector_time_and_lease_expiry() {
     let mut next = input;
     next["edits"] = json!([]);
     let second = store.apply(report(&next, true).unwrap(), 15).unwrap();
-    assert_eq!(first.sequence, second.sequence);
+    assert_eq!(first.sequence + 1, second.sequence);
     store.maintenance(30);
     assert!(store.rows(None, 30)[0].recent_edits.is_empty());
     store.maintenance(100);
@@ -361,7 +375,7 @@ fn subscribers_follow_refresh_edit_expiry_and_session_expiry() {
         .apply(signal(Host::Claude, "UserPromptSubmit", true), 31)
         .unwrap();
     let refreshed = stream.next().unwrap().unwrap();
-    assert_eq!(change.sequence, refreshed.sequence);
+    assert_eq!(change.sequence + 1, refreshed.sequence);
     assert_eq!(refreshed.rows[0].expires_in_ms, 100);
     store.maintenance(40);
     let expiry = stream.next().unwrap().unwrap();
@@ -371,4 +385,309 @@ fn subscribers_follow_refresh_edit_expiry_and_session_expiry() {
     let end = stream.next().unwrap().unwrap();
     assert_eq!(end.removed.len(), 1);
     assert!(end.rows.is_empty());
+}
+
+#[test]
+fn approval_survives_five_minutes_but_edits_and_ordinary_sessions_expire() {
+    let mut store = Collector::new(300_000, 60_000);
+    let mut feed = store.subscribe(None, 0).unwrap();
+    feed.next().unwrap();
+    store
+        .apply(signal(Host::Codex, "PostToolUse", true), 0)
+        .unwrap();
+    store
+        .apply(signal(Host::Codex, "PermissionRequest", true), 1)
+        .unwrap();
+    store
+        .apply(signal(Host::Claude, "PermissionDenied", false), 1)
+        .unwrap();
+    store.maintenance(300_001);
+    let rows = store.rows(None, 300_001);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, Phase::PermissionRequested);
+    assert_eq!(rows[0].age_ms, 300_000);
+    assert_eq!(rows[0].expires_in_ms, 3_300_000);
+    assert!(rows[0].recent_edits.is_empty());
+    assert_eq!(store.next_expiry_ms(), Some(3_600_001));
+    store.maintenance(3_600_001);
+    assert!(store.rows(None, 3_600_001).is_empty());
+    for _ in 0..4 {
+        feed.next().unwrap();
+    }
+    let expiry = feed.next().unwrap().unwrap();
+    assert_eq!(expiry.removed.len(), 1);
+    assert_eq!(expiry.removed[0].1.host, Harness::Builtin(Host::Codex));
+}
+
+#[test]
+fn approval_refresh_resume_and_end_use_the_actual_deadline() {
+    let mut store = Collector::new(100, 30).with_approval_lease(600);
+    let request = || signal(Host::Claude, "PermissionRequest", false);
+    let first = store.apply(request(), 0).unwrap();
+    assert_eq!(
+        store.apply(request(), 200).unwrap().sequence,
+        first.sequence + 1
+    );
+    assert_eq!(store.next_expiry_ms(), Some(800));
+    store
+        .apply(signal(Host::Claude, "PostToolUse", false), 400)
+        .unwrap();
+    assert_eq!(store.rows(None, 420)[0].expires_in_ms, 80);
+    store.maintenance(500);
+    assert!(store.rows(None, 500).is_empty());
+    store.apply(request(), 501).unwrap();
+    store
+        .apply(signal(Host::Claude, "SessionEnd", false), 502)
+        .unwrap();
+    assert!(store.rows(None, 502).is_empty());
+    assert_eq!(
+        Collector::new(100, 30)
+            .with_approval_lease(10)
+            .status(0)
+            .approval_lease_ms,
+        Some(100)
+    );
+}
+
+#[test]
+fn scoped_watches_skip_unrelated_traffic_then_refresh_without_a_gap() {
+    let mut store = Collector::new(1000, 100);
+    let event = || signal(Host::Claude, "PermissionRequest", false);
+    store.apply(event(), 0).unwrap();
+    let mut feed = store.subscribe(Some(event().workspace), 1).unwrap();
+    let baseline = feed.next().unwrap().unwrap();
+    assert_eq!(baseline.rows[0].age_ms, 1);
+    for n in 2..70 {
+        let mut other = signal(Host::Codex, "SessionStart", false);
+        other.workspace.id = "eeeeeeeeeeeeeeee".into();
+        store.apply(other, n).unwrap();
+    }
+    // Same scope and scan position, but this subscriber's baseline already
+    // covers the unrelated changes. Each needs its own delivery range.
+    let mut late = store.subscribe(Some(event().workspace), 69).unwrap();
+    let late_baseline = late.next().unwrap().unwrap();
+    assert!(late_baseline.sequence > baseline.sequence);
+    let changed = store.apply(event(), 70).unwrap();
+    let delta = feed.next().unwrap().unwrap();
+    assert_eq!(delta.sequence, changed.sequence);
+    assert_eq!(delta.rows[0].age_ms, 0);
+    assert_eq!(delta.rows[0].expires_in_ms, 3_600_000);
+    let late_delta = late.next().unwrap().unwrap();
+    assert_eq!(late_delta.sequence, changed.sequence);
+    assert_eq!(late_delta.rows[0].age_ms, 0);
+}
+
+#[test]
+fn wire_mirror_applies_a_checkout_move_atomically_and_rejects_gaps() {
+    use crate::replication::{Mirror, Scope};
+    let mut store = Collector::new(100, 30);
+    let mut mirror = Mirror::default();
+    let mut stream = store.watch(mirror.begin(&Scope::All), 0).unwrap();
+    let baseline = stream.packet().unwrap().unwrap();
+    assert!(mirror.apply(baseline).unwrap().unwrap().baseline);
+    let edit = || signal(Host::Codex, "PostToolUse", true);
+    store.apply(edit(), 1).unwrap();
+    let first = stream.packet().unwrap().unwrap();
+    let row = mirror.apply(first.clone()).unwrap().unwrap();
+    assert_eq!(row.rows[0].recent_edits.len(), 1);
+    assert!(mirror.apply(first).unwrap().is_none());
+    let mut next = edit();
+    next.workspace.id = "cccccccccccccccc".into();
+    store.apply(next, 2).unwrap();
+    let moved = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!((moved.removed.len(), moved.rows.len()), (1, 1));
+    assert_eq!(moved.rows[0].recent_edits.len(), 1);
+    store.apply(edit(), 3).unwrap();
+    let _missed = stream.packet().unwrap().unwrap();
+    store.apply(edit(), 4).unwrap();
+    let err = mirror.apply(stream.packet().unwrap().unwrap()).unwrap_err();
+    assert_eq!(err.code, Code::StreamClosed);
+}
+
+#[test]
+fn antigravity_hooks_preserve_privacy_phases_and_identity() {
+    let cwd = env!("CARGO_MANIFEST_DIR");
+    let raw = json!({
+        "conversationId": "private-conv-42",
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+        "transcriptPath": "/private/transcript.jsonl",
+        "artifactDirectoryPath": "/private/artifacts",
+        "lastUserInput": "private-prompt",
+        "hookEventName": "PostToolUse",
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "edit_file",
+            "args": {
+                "Path": format!("{cwd}/src/main.rs"),
+                "Replacement": "private-code"
+            }
+        }
+    });
+    for files in [false, true] {
+        let event = event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            raw.to_string().as_bytes(),
+            files,
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(!encoded.contains("private"));
+        assert!(!encoded.contains(cwd));
+        assert_eq!(event.phase, Phase::Working);
+        assert_eq!(event.edits.len(), usize::from(files));
+        if files {
+            assert!(event.edits[0].ends_with("src/main.rs"));
+        }
+    }
+
+    // Hook and `birdsong report antigravity` must produce identical handles.
+    let reported = event::report(
+        &Identity::TEST,
+        "antigravity".parse().unwrap(),
+        json!({
+            "version": 1,
+            "session_id": "private-conv-42",
+            "cwd": cwd,
+            "phase": "working"
+        })
+        .to_string()
+        .as_bytes(),
+        false,
+    )
+    .unwrap();
+    let hooked = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        raw.to_string().as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(hooked.session, reported.session);
+
+    let mut child = raw.clone();
+    child["rootConversationId"] = raw["conversationId"].clone();
+    child["conversationId"] = json!("child-conversation");
+    child["cwd"] = json!("");
+    let child = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        child.to_string().as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(child.session.id, reported.session.id);
+    assert!(child.session.agent.is_some());
+    assert_eq!(child.workspace, reported.workspace);
+
+    // Failed PostToolUse surfaces Phase::Failed and records no edits.
+    let mut failed = raw.clone();
+    failed["error"] = json!("exit status 1");
+    let failed_event = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        failed.to_string().as_bytes(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(failed_event.phase, Phase::Failed);
+    assert!(failed_event.edits.is_empty());
+
+    // Shell commands never produce inferred edits.
+    let shell = json!({
+        "conversationId": "private-conv-42",
+        "cwd": cwd,
+        "hookEventName": "PostToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "sed -i '' s/a/b/ src/main.rs" }
+        }
+    });
+    assert!(
+        event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            shell.to_string().as_bytes(),
+            true,
+        )
+        .unwrap()
+        .edits
+        .is_empty()
+    );
+
+    // PreToolUse tool classification and SessionStart workspacePaths fallback.
+    let start = json!({
+        "conversationId": "private-conv-42",
+        "workspacePaths": [cwd],
+        "hookEventName": "SessionStart"
+    });
+    assert_eq!(
+        event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            start.to_string().as_bytes(),
+            false,
+        )
+        .unwrap()
+        .phase,
+        Phase::Ready
+    );
+    for (tool, expected) in [
+        ("edit_file", Phase::Editing),
+        ("read_file", Phase::Reading),
+        ("run_command", Phase::RunningTool),
+    ] {
+        let pre = json!({
+            "conversationId": "private-conv-42",
+            "cwd": cwd,
+            "hookEventName": "PreToolUse",
+            "toolCall": { "name": tool, "args": { "Path": "src/main.rs" } }
+        });
+        let ev = event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            pre.to_string().as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ev.phase, expected);
+        assert!(ev.edits.is_empty());
+    }
+
+    // Stop maps terminationReason accurately.
+    for (reason, expected) in [
+        ("NO_TOOL_CALL", Phase::Idle),
+        ("USER_CANCELED", Phase::Interrupted),
+        ("ERROR", Phase::Failed),
+        ("MAX_INVOCATIONS", Phase::Failed),
+    ] {
+        let stop = json!({
+            "conversationId": "private-conv-42",
+            "cwd": cwd,
+            "hookEventName": "Stop",
+            "terminationReason": reason
+        });
+        assert_eq!(
+            event::normalize(
+                &Identity::TEST,
+                Host::Antigravity,
+                stop.to_string().as_bytes(),
+                false,
+            )
+            .unwrap()
+            .phase,
+            expected
+        );
+    }
+
+    // Invalid payloads fail without repeating raw input text.
+    let bad = br#"{"hookEventName":"private-secret","conversationId":"s","cwd":"/"}"#;
+    let err =
+        event::normalize(&Identity::TEST, Host::Antigravity, bad.as_slice(), false).unwrap_err();
+    assert_eq!(err.code, Code::InvalidInput);
+    assert!(!err.message.contains("private-secret"));
 }

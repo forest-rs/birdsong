@@ -3,25 +3,35 @@
 
 //! Local collector, host hook adapter and read-only presence queries.
 
+#[cfg(not(any(unix, feature = "lan")))]
+compile_error!("Birdsong on Windows requires --features lan and a remote collector");
+
+#[cfg(unix)]
 mod collector;
+#[cfg(feature = "lan")]
+mod discovery;
 mod error;
 mod event;
+#[cfg(unix)]
 mod feed;
 mod identity;
 mod ipc;
+mod model;
 mod plugins;
+mod replication;
 mod stream;
 mod ui;
 mod view;
 
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
+#[cfg(unix)]
 use collector::Collector;
 use error::{Code, Error, Result};
 use event::{Harness, Host};
@@ -32,7 +42,7 @@ use view::{Filter, Roster, View};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local presence for independent coding agents",
+    about = "Presence for independent coding agents",
     after_help = "Run 'birdsong serve --watch' for a collector and live roster in one terminal. Agents can query 'birdsong who --repo . --json'."
 )]
 struct Cli {
@@ -41,13 +51,16 @@ struct Cli {
     /// Private collector directory. Defaults to ~/.birdsong.
     #[arg(long, global = true, env = "BIRDSONG_HOME", value_name = "DIR")]
     home: Option<PathBuf>,
+    /// Pinned WebTransport collector IP:PORT or @NAME (requires the lan feature).
+    #[arg(long, global = true, env = "BIRDSONG_REMOTE")]
+    remote: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Install Birdsong via the host's plugin marketplace.
+    /// Install Birdsong for one or more coding agents.
     Install {
         #[command(flatten)]
         targets: plugins::Targets,
@@ -62,11 +75,30 @@ enum Command {
     Plugins(plugins::Plugins),
     /// Diagnose collector connectivity and host plugin setup.
     Doctor,
+    /// List unverified Birdsong collectors announced on the LAN.
+    #[cfg(feature = "lan")]
+    Discover {
+        /// Time to listen for announcements.
+        #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u64).range(1..=30000))]
+        timeout_ms: u64,
+    },
     /// Run the foreground collector, optionally with a live roster.
+    #[cfg(unix)]
     Serve {
+        /// Also accept paired WebTransport clients on this IP:PORT.
+        #[cfg(feature = "lan")]
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        /// Announce the WebTransport listener via mDNS under this name.
+        #[cfg(feature = "lan")]
+        #[arg(long, requires = "listen")]
+        advertise: Option<String>,
         /// Expire a session after this many seconds without a signal.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
         lease_secs: u64,
+        /// Keep a permission request for at least this many quiet seconds.
+        #[arg(long, default_value_t = collector::DEFAULT_APPROVAL_SECS, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        approval_secs: u64,
         /// Keep recent edit signals for this many seconds, capped by the lease.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
         edit_secs: u64,
@@ -153,7 +185,10 @@ fn emit(data: &impl Serialize) -> Result<()> {
 
 fn collector_home(home: Option<PathBuf>) -> Result<PathBuf> {
     let home = home
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".birdsong")))
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|h| PathBuf::from(h).join(".birdsong"))
+        })
         .ok_or_else(|| Error::invalid("Set BIRDSONG_HOME or HOME"))?;
     if !home.is_absolute() {
         return Err(Error::invalid("BIRDSONG_HOME must be absolute"));
@@ -161,8 +196,8 @@ fn collector_home(home: Option<PathBuf>) -> Result<PathBuf> {
     Ok(home)
 }
 
-fn publish(home: &Path, event: event::Event, json: bool) -> Result<()> {
-    let Response::Received(receipt) = ipc::call(home, Request::Report(event))? else {
+fn publish(client: &ipc::Client, event: event::Event, json: bool) -> Result<()> {
+    let Response::Received(receipt) = client.call(Request::Report(event))? else {
         return Err(Error::invalid("Expected receipt"));
     };
     if json {
@@ -173,16 +208,24 @@ fn publish(home: &Path, event: event::Event, json: bool) -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     let output = cli.output;
-    let home = || collector_home(cli.home);
+    let client = || ipc::Client::new(collector_home(cli.home.clone())?, cli.remote.clone());
     let (view, filter) = match cli.command {
         Command::Install { targets, source } => {
             return plugins::install(targets, source.as_deref(), output);
         }
         Command::Uninstall(targets) => return plugins::uninstall(targets, output),
         Command::Plugins(plugins::Plugins::List) => return plugins::inspect(None, output),
-        Command::Doctor => return plugins::inspect(Some(&home()?), output),
+        #[cfg(feature = "lan")]
+        Command::Discover { timeout_ms } => return discovery::list(timeout_ms, output.json),
+        Command::Doctor => return plugins::inspect(Some(&client()?), output),
+        #[cfg(unix)]
         Command::Serve {
+            #[cfg(feature = "lan")]
+            listen,
+            #[cfg(feature = "lan")]
+            advertise,
             lease_secs,
+            approval_secs,
             edit_secs,
             watch,
             display,
@@ -192,7 +235,12 @@ fn run(cli: Cli) -> Result<()> {
                     "Use serve --watch with --repo, --file, --interval or --count",
                 ));
             }
-            let home = ipc::prepare(&home()?)?;
+            if cli.remote.is_some() {
+                return Err(Error::invalid(
+                    "Unset BIRDSONG_REMOTE before starting a collector",
+                ));
+            }
+            let home = ipc::prepare(&collector_home(cli.home)?)?;
             let render = if watch {
                 let selection = display.filter.resolve(&home.identity)?;
                 Some((selection.workspace, move |mut local: ipc::LocalWatch| {
@@ -207,9 +255,16 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
+            // Watch positions are scoped to a single lifetime of the collector.
+            let mut epoch = [0; 8];
+            io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut epoch)?;
+            let epoch = u64::from_le_bytes(epoch);
             return ipc::serve(
                 home,
-                Collector::new(lease_secs * 1000, edit_secs * 1000),
+                Collector::with_epoch(lease_secs * 1000, edit_secs * 1000, epoch)
+                    .with_approval_lease(approval_secs * 1000),
+                #[cfg(feature = "lan")]
+                listen.map(|bind| (bind, advertise)),
                 |socket| {
                     let palette = output.palette(io::stderr());
                     let title = palette.title("Collector");
@@ -220,7 +275,7 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Command::Status => {
-            let Response::Status(s) = ipc::call(&home()?, Request::Status)? else {
+            let Response::Status(s) = client()?.call(Request::Status)? else {
                 return Err(Error::invalid("Expected status"));
             };
             if output.json {
@@ -230,32 +285,24 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Command::Hook { host, sharing } => {
-            let home = home()?;
-            let event = event::normalize(
-                &ipc::identity(&home)?,
-                host,
-                io::stdin().lock(),
-                sharing.files,
-            )?;
-            return publish(&home, event, output.json);
+            let client = client()?;
+            let event =
+                event::normalize(&client.identity()?, host, io::stdin().lock(), sharing.files)?;
+            return publish(&client, event, output.json);
         }
         Command::Report { host, sharing } => {
-            let home = home()?;
-            let event = event::report(
-                &ipc::identity(&home)?,
-                host,
-                io::stdin().lock(),
-                sharing.files,
-            )?;
-            return publish(&home, event, output.json);
+            let client = client()?;
+            let event =
+                event::report(&client.identity()?, host, io::stdin().lock(), sharing.files)?;
+            return publish(&client, event, output.json);
         }
         Command::Who(filter) => (View::Who, filter),
         Command::Attention(filter) => (View::Attention, filter),
         Command::Conflicts(filter) => (View::Conflicts, filter),
         Command::Watch(display) => {
-            let home = home()?;
-            let selection = display.filter.resolve(&ipc::identity(&home)?)?;
-            let mut remote = ipc::Remote::open(&home, selection.workspace)?;
+            let client = client()?;
+            let selection = display.filter.resolve(&client.identity()?)?;
+            let mut remote = client.subscribe(selection.workspace, output.json)?;
             return stream::watch(
                 || remote.next(),
                 selection.file,
@@ -269,15 +316,15 @@ fn run(cli: Cli) -> Result<()> {
             events,
             count,
         } => {
-            let home = home()?;
-            let selection = filter.resolve(&ipc::identity(&home)?)?;
-            let remote = ipc::Remote::open(&home, selection.workspace)?;
+            let client = client()?;
+            let selection = filter.resolve(&client.identity()?)?;
+            let remote = client.subscribe(selection.workspace, output.json)?;
             return stream::subscribe(remote, selection.file, events, count, output);
         }
     };
-    let home = home()?;
-    let selection = filter.resolve(&ipc::identity(&home)?)?;
-    let Response::Roster(rows) = ipc::call(&home, Request::Roster(selection.workspace))? else {
+    let client = client()?;
+    let selection = filter.resolve(&client.identity()?)?;
+    let Response::Roster(rows) = client.call(Request::Roster(selection.workspace))? else {
         return Err(Error::invalid("Expected a roster"));
     };
     show(
@@ -330,5 +377,5 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

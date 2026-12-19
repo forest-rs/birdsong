@@ -1,7 +1,7 @@
 # Contributing to Birdsong
 
 Use Rust 1.89 or newer on macOS or Linux. Keep the workspace lockfile
-committed. The application uses the released `ruthere` crate from crates.io.
+committed.
 
 ## Local checks
 
@@ -29,7 +29,7 @@ An external adapter can live in its own repository and invoke
 Keep host-specific event parsing in `event.rs` and policy in `collector.rs`.
 Use synthetic hook inputs. Never check in real transcripts, prompts or local
 paths. Cover the reporting-disabled case and the collector-unavailable case.
-Test JSON changes with a real CLI invocation and keep both roster skills in sync.
+Test JSON changes with a real CLI invocation and keep all roster skills in sync.
 
 With the host CLIs installed you can check the packages without changing
 your normal plugin configuration.
@@ -53,16 +53,19 @@ user-visible changes in the [repository changelog](CHANGELOG.md).
 
 ## Release archives
 
-Run `./scripts/package.sh` from a clean checkout to build and test the native
-archive under `target/dist/`. The CLI version must have a dated section in
+Run `./scripts/package.sh --check` to test packaging in a temporary directory.
+Run `./scripts/package.sh` from a clean checkout (Git Bash on Windows)
+to build and smoke-test the LAN-enabled archive under `target/dist/`.
+Windows ships a network client. Test the pinned client with
+`cargo test --locked --features lan --test lan_client`. The CLI version must have a dated section in
 the root changelog. Run the **Release archives** workflow on the same commit
-as green CI. Download the four artifacts and verify the version and target
+as green CI. Download the five artifacts and verify the version and target
 of each archive before publishing them with a SHA-256 checksum file under
 one `vX.Y.Z` tag. The workflow only builds artifacts. It never publishes.
 
 ## Cargo release
 
-The binary crate ships the CLI. The GitHub archives include both plugins.
+The binary crate ships the CLI. The GitHub archives include all three plugins.
 Check `cargo package -p birdsong --locked --list` and
 `cargo publish -p birdsong --locked --dry-run` before publishing. After
 release approval, run `cargo publish -p birdsong --locked` and verify

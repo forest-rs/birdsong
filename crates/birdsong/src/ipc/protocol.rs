@@ -3,25 +3,22 @@
 
 //! Socket versioning is independent of the public CLI and report formats.
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use ruthere_wire::{PROTOCOL_VERSION_V1 as VERSION, WireEnvelope};
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::Code;
 use crate::Error;
 
-const VERSION: u32 = 1;
-
-#[derive(Serialize, Deserialize)]
+// Keep strict field rejection when receiving a v1 envelope.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame<T> {
-    version: u32,
+    version: u16,
     payload: T,
 }
 
-pub(super) fn frame<T>(payload: T) -> Frame<T> {
-    Frame {
-        version: VERSION,
-        payload,
-    }
+pub(super) fn frame<T>(payload: T) -> WireEnvelope<T> {
+    WireEnvelope::v1(payload)
 }
 
 #[derive(Debug)]
