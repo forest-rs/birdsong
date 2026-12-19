@@ -55,8 +55,8 @@ fn bearer(key: &[u8; 32]) -> blake3::Hash {
 }
 
 async fn write_frame(tx: &mut SendStream, message: impl Serialize, limit: u64) -> Result<()> {
-    let bytes = serde_json::to_vec(&protocol::frame(message))
-        .map_err(|_| Error::invalid("Cannot encode network frame"))?;
+    let bytes =
+        serde_json::to_vec(&message).map_err(|_| Error::invalid("Cannot encode network frame"))?;
     if bytes.len() as u64 > limit {
         return Err(Error::invalid("Oversized network frame"));
     }
@@ -165,7 +165,7 @@ impl Peer {
                 send.write_all(bearer(&self.key).as_bytes())
                     .await
                     .map_err(disconnected)?;
-                write_frame(&mut send, request, super::REQUEST_MAX).await?;
+                write_frame(&mut send, protocol::frame(request), super::REQUEST_MAX).await?;
                 Ok::<_, Error>((endpoint, connection, send, recv))
             })
             .await

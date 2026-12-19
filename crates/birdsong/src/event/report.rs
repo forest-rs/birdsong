@@ -83,10 +83,13 @@ pub(crate) fn report(
         }
     }
     Ok(Event {
+        tool: None,
         session: Session::new(identity, host, &input.session_id, input.agent_id.as_deref()),
         workspace,
         phase,
         files_enabled: share_files,
         edits: edits.into_iter().collect(),
+        intents: Vec::new(),
+        locks: None,
     })
 }

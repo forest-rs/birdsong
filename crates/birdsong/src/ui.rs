@@ -9,7 +9,7 @@ use std::io::{self, IsTerminal};
 use clap::builder::styling::{AnsiColor, Style};
 
 use crate::Code;
-use crate::event::Host;
+use crate::event::{Host, Phase, Tool};
 use crate::model::Status;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -123,9 +123,18 @@ pub(crate) fn status(s: &Status, output: Output) -> String {
     let bold = palette.bold();
     let muted = palette.muted();
     let indent = "  ";
+    let locks = if s.locks > 0 {
+        format!(
+            "  ·  {} {}",
+            s.locks,
+            if s.locks == 1 { "lock" } else { "locks" }
+        )
+    } else {
+        String::new()
+    };
     let mut text = format!(
         "{title}    {ok}Online{ok:#} for {}\n\n\
-        {indent}{muted}Roster    {muted:#}  {bold}{}{bold:#}  ·  {} {}  ·  sequence {}\n\
+        {indent}{muted}Roster    {muted:#}  {bold}{}{bold:#}{locks}  ·  {} {}  ·  sequence {}\n\
         {indent}{muted}Retention {muted:#}  {} session lease  ·  {} edit window  ·  {} approval lease\n\
         {indent}{muted}Activity  {muted:#}  {} recorded  ·  {} refreshed  ·  {} expired  ·  {} retracted",
         duration(s.uptime_ms),
@@ -173,5 +182,47 @@ pub(crate) fn error(err: &crate::Error, output: Output, status: bool) {
         } else {
             eprintln!("{bad}Birdsong  /  Error{bad:#}    {}", err.message);
         }
+    }
+}
+
+impl Tool {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Shell => "shell command",
+            Self::Read => "file read",
+            Self::Search => "file search",
+            Self::Edit => "file edit",
+            Self::Web => "web lookup",
+            Self::Agent => "subagent call",
+            Self::Plan => "planning tool",
+            Self::Question => "question",
+            Self::Integration => "integration",
+            Self::Other => "tool call",
+        }
+    }
+}
+
+/// Use verbs for ongoing operations and retain the reason for an alert.
+pub(crate) fn activity(phase: Phase, tool: Option<Tool>) -> String {
+    let Some(tool) = tool else {
+        return phase.label().to_owned();
+    };
+    match phase {
+        Phase::Reading | Phase::Editing | Phase::RunningTool => match tool {
+            Tool::Shell => "running shell",
+            Tool::Read => "reading file",
+            Tool::Search => "searching files",
+            Tool::Edit => "editing file",
+            Tool::Web => "browsing web",
+            Tool::Agent => "using subagent",
+            Tool::Plan => "planning",
+            Tool::Question => "asking user",
+            Tool::Integration => "using integration",
+            Tool::Other => "using tool",
+        }
+        .to_owned(),
+        Phase::PermissionRequested => format!("awaiting permission · {}", tool.label()),
+        Phase::Failed => format!("failed · {}", tool.label()),
+        _ => phase.label().to_owned(),
     }
 }

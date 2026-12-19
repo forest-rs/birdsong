@@ -444,10 +444,11 @@ fn diagnose(client: &ipc::Client, checks: &mut [Check]) -> Doctor {
     // This second sample is optional. A failed roster read is not evidence
     // of zero sessions. A session can also appear in multiple workspaces.
     if collector.is_ok()
-        && let Ok(Response::Roster(rows)) = client.call(Request::Roster(None))
+        && let Ok(Response::Roster(snapshot)) = client.call(Request::Roster(None))
     {
         for check in checks {
-            let sessions: std::collections::BTreeSet<_> = rows
+            let sessions: std::collections::BTreeSet<_> = snapshot
+                .rows
                 .iter()
                 .map(|row| &row.session)
                 .filter(|session| session.host == Harness::Builtin(check.host))

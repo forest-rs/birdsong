@@ -82,14 +82,15 @@ async fn antigravity_client_reports_a_relative_path_over_pinned_webtransport() {
         recv.read_exact(&mut bytes).await.unwrap();
         let frame: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(frame["version"], 1);
+        assert_eq!(frame["payload"]["birdsong_version"], 1);
         assert!(!frame.to_string().contains("secret-"));
-        let report = &frame["payload"]["Report"];
+        let report = &frame["payload"]["message"]["Report"];
         assert_eq!(report["edits"], json!(["src/lib.rs"]));
         assert_eq!(report["session"]["host"], "antigravity");
         assert_eq!(report["phase"], "working");
-        let response = json!({"version":1,"payload":{"Received":{
+        let response = json!({"version":1,"payload":{"birdsong_version":1,"message":{"Received":{
             "session":report["session"],"phase":"working","edits":1,"removed":0,"sequence":2
-        }}})
+        }}}})
         .to_string();
         let size = u32::try_from(response.len()).unwrap().to_be_bytes();
         send.write_all(&size).await.unwrap();

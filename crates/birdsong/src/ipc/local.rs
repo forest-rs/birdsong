@@ -20,6 +20,8 @@ use crate::event::Workspace;
 use crate::feed::Subscription;
 use crate::identity::Identity;
 use crate::model::Batch;
+use crate::observe::Target;
+use crate::probe::LockObservation;
 use crate::{Error, Result};
 
 use super::{REQUEST_MAX, RESPONSE_MAX, Request, Response, protocol};
@@ -152,10 +154,6 @@ impl Remote {
         }
         match protocol::decode(&line)? {
             Response::Update(batch) => Ok(batch),
-            Response::Failed(e) if e.code == Code::InvalidInput => Err(Error::new(
-                Code::ProtocolMismatch,
-                "Collector does not support subscriptions. Update and restart birdsong serve.",
-            )),
             Response::Failed(e) => Err(e),
             _ => Err(Error::invalid("Expected a subscription update")),
         }
@@ -171,7 +169,8 @@ fn handle(store: &mut Collector, request: Request, now: u64) -> Result<Reply> {
     store.maintenance(now);
     Ok(Reply::Single(match request {
         Request::Report(event) => Response::Received(store.apply(event, now)?),
-        Request::Roster(scope) => Response::Roster(store.rows(scope, now)),
+        Request::Observe(observation) => Response::Observed(store.observe(observation, now)?),
+        Request::Roster(scope) => Response::Roster(store.snapshot(scope, now)),
         Request::Status => Response::Status(store.status(now)),
         Request::Watch(request) => return store.watch(request, now).map(Reply::Stream),
     }))
@@ -183,6 +182,7 @@ pub(super) enum Work {
         reply: mpsc::Sender<Result<Reply>>,
         deadline: Instant,
     },
+    Observe(LockObservation),
     Resync(Subscription, mpsc::Sender<Result<Subscription>>),
     WatchStopped(Result<()>),
     ListenerStopped,
@@ -230,7 +230,7 @@ fn respond(stream: &mut UnixStream, tx: &SyncSender<Work>) -> Result<()> {
         }
         Err(err) => Response::Failed(err),
     };
-    send(stream, &protocol::frame(response))
+    send(stream, &protocol::reply(&response))
 }
 
 pub(super) fn dispatch(
@@ -344,10 +344,30 @@ pub(crate) fn prepare(home: &Path) -> Result<BoundHome> {
     })
 }
 
+fn start_observer(mut targets: Vec<Target>, tx: SyncSender<Work>) -> Result<()> {
+    std::thread::Builder::new().spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            for target in &mut targets {
+                let Some((sample, _)) = target.next_sample() else {
+                    continue;
+                };
+                match tx.try_send(Work::Observe(sample)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => target.retry(),
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
 pub(crate) fn serve(
     home: BoundHome,
     store: Collector,
     #[cfg(feature = "lan")] listen_addr: Option<(std::net::SocketAddr, Option<String>)>,
+    mut observe: Vec<Target>,
     ready: impl FnOnce(&Path),
     watch: Option<(
         Option<Workspace>,
@@ -376,6 +396,14 @@ pub(crate) fn serve(
 
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    for target in &mut observe {
+        if let Some((sample, _)) = target.next_sample() {
+            store.observe(sample, now())?;
+        }
+    }
+    if !observe.is_empty() {
+        start_observer(observe, tx.clone())?;
+    }
     if let Some((scope, watch)) = watch {
         let subscription = store.subscribe(scope, now())?;
         let sender = tx.clone();
@@ -396,6 +424,11 @@ pub(crate) fn serve(
             .next_expiry_ms()
             .map_or(60_000, |end| end.saturating_sub(now()));
         match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(Work::Observe(observation)) => {
+                let at = now();
+                store.maintenance(at);
+                let _ = store.observe(observation, at);
+            }
             Ok(Work::Resync(previous, reply)) => {
                 let at = now();
                 store.maintenance(at);
