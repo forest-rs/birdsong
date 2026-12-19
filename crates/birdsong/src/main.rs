@@ -289,8 +289,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Hook { host, sharing } => {
             let client = client()?;
-            let event =
-                event::normalize(&client.identity()?, host, io::stdin().lock(), sharing.files)?;
+            let event = event::normalize_hook(
+                &client.identity()?,
+                host,
+                io::stdin().lock(),
+                sharing.files,
+            )?;
             return publish(&client, event, output.json);
         }
         Command::Report { host, sharing } => {

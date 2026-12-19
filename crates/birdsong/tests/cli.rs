@@ -1378,6 +1378,31 @@ fn antigravity_plugin_lifecycle_and_hooks_work_end_to_end() {
 }
 
 #[test]
+fn hooks_report_lock_transitions_without_exposing_target_paths() {
+    let mut f = Fixture::new();
+    fs::write(f.root.join("Cargo.toml"), "[workspace]").unwrap();
+    let profile = f.root.join("target/release");
+    fs::create_dir_all(&profile).unwrap();
+    let lock = fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+    lock.lock().unwrap();
+    f.start();
+    let stream = Live::open(&f, &["subscribe", "--events", "locks"]);
+    assert_eq!(stream.next()["events"], json!([]));
+    f.hook(CLAUDE, "SessionStart", json!({}));
+    let start = stream.next();
+    assert_eq!(start["events"][0]["held"], true);
+    assert!(!start.to_string().contains("target/release"));
+    let target = &start["events"][0]["target_id"];
+    assert_eq!(f.query(&["locks"])["locks"][0]["target_id"], *target);
+    lock.unlock().unwrap();
+    f.hook(CLAUDE, "Stop", json!({}));
+    let end = stream.next();
+    assert_eq!(end["events"][0]["held"], false);
+    assert_eq!(end["events"][0]["target_id"], *target);
+    assert_eq!(f.query(&["status"])["locks"], 0);
+}
+
+#[test]
 fn linked_git_worktrees_surface_cross_worktree_overlaps() {
     let mut f = Fixture::new();
     let main_repo = f.root.join("main-repo");

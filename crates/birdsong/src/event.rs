@@ -12,7 +12,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::Identity;
-use crate::probe::{Reading, resolve_git_dirs};
+use crate::probe::{Probe, Reading, resolve_git_dirs};
 use crate::{Error, Result};
 
 mod report;
@@ -582,6 +582,7 @@ fn normalize_inner(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn normalize(
     identity: &Identity,
     host: Host,
@@ -589,4 +590,16 @@ pub(crate) fn normalize(
     share_files: bool,
 ) -> Result<Event> {
     normalize_inner(identity, host, reader, share_files).map(|(event, _, _)| event)
+}
+
+/// Normalize a host hook event and attach a non-blocking local lock probe.
+pub(crate) fn normalize_hook(
+    identity: &Identity,
+    host: Host,
+    reader: impl Read,
+    share_files: bool,
+) -> Result<Event> {
+    let (mut event, cwd, root) = normalize_inner(identity, host, reader, share_files)?;
+    event.locks = Some(Probe::new(identity, &cwd, root).read());
+    Ok(event)
 }

@@ -10,6 +10,9 @@ and `--json` options as `watch`. Filters affect only the display. The
 collector still accepts reports and queries across all workspaces.
 Reaching `--count` stops the combined process.
 
+Hooks check Cargo locks in the debug and release profiles and the Git index
+in their worktree. A keyed target ID distinguishes Cargo output directories.
+
 The collector starts empty and keeps observations in memory. Its default
 socket is `~/.birdsong/collector.sock`. To isolate a group of clients, set
 `BIRDSONG_HOME` to the same short, absolute directory path in all processes.
