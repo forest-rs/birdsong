@@ -14,7 +14,11 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 ### Added
 
-- Sample Cargo and Git locks when hooks report activity.
+- Observe Cargo build locks (`target/debug` and `target/release`) and Git index locks
+  (`<git-dir>/index.lock`) via non-blocking local probes with `birdsong locks`,
+  `birdsong observe`, `birdsong serve --observe DIR`, `subscribe --events locks`
+  and opportunistic hook checks. The roster highlights possible
+  contention when lock observations coincide with tool activity.
 - Link sibling Git worktrees via a hashed `repo_id` so unscoped `conflicts` and
   `who` queries highlight cross-worktree file overlaps (`worktree_overlaps`).
 - Publish short-lived `PreToolUse` edit intents (`pending_edits`) when file

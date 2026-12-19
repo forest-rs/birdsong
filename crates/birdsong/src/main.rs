@@ -17,6 +17,7 @@ mod feed;
 mod identity;
 mod ipc;
 mod model;
+mod observe;
 mod plugins;
 mod probe;
 mod replication;
@@ -103,6 +104,9 @@ enum Command {
         /// Keep recent edit signals for this many seconds, capped by the lease.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
         edit_secs: u64,
+        /// Poll these checkouts for active Cargo build locks and Git index locks.
+        #[arg(long = "observe", value_name = "DIR")]
+        observe: Vec<PathBuf>,
         /// Show the live roster in this terminal. Stopping it also stops the collector.
         #[arg(long)]
         watch: bool,
@@ -117,6 +121,18 @@ enum Command {
     Conflicts(Filter),
     /// Show active Cargo build locks and Git index locks.
     Locks(Filter),
+    /// Poll local checkouts for active Cargo build locks and Git index locks.
+    Observe {
+        /// Checkout directory to observe (repeatable; defaults to current directory).
+        #[arg(long = "repo", value_name = "DIR")]
+        repos: Vec<PathBuf>,
+        /// Poll every 50–4000 ms, within the 15-second lock lease.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(50..=observe::REFRESH_MS))]
+        interval_ms: u64,
+        /// Probe once, publish the current lock state and exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Refresh the roster until interrupted.
     Watch(WatchOptions),
     /// Stream a baseline and live changes, optionally as newline-delimited JSON.
@@ -230,6 +246,7 @@ fn run(cli: Cli) -> Result<()> {
             lease_secs,
             approval_secs,
             edit_secs,
+            observe,
             watch,
             display,
         } => {
@@ -244,6 +261,7 @@ fn run(cli: Cli) -> Result<()> {
                 ));
             }
             let home = ipc::prepare(&collector_home(cli.home)?)?;
+            let observe = observe::targets(&home.identity, observe)?;
             let render = if watch {
                 let selection = display.filter.resolve(&home.identity)?;
                 Some((selection.workspace, move |mut local: ipc::LocalWatch| {
@@ -268,6 +286,7 @@ fn run(cli: Cli) -> Result<()> {
                     .with_approval_lease(approval_secs * 1000),
                 #[cfg(feature = "lan")]
                 listen.map(|bind| (bind, advertise)),
+                observe,
                 |socket| {
                     let palette = output.palette(io::stderr());
                     let title = palette.title("Collector");
@@ -302,6 +321,14 @@ fn run(cli: Cli) -> Result<()> {
             let event =
                 event::report(&client.identity()?, host, io::stdin().lock(), sharing.files)?;
             return publish(&client, event, output.json);
+        }
+        Command::Observe {
+            repos,
+            interval_ms,
+            once,
+        } => {
+            let client = client()?;
+            return observe::run(&client, repos, interval_ms, once, output);
         }
         Command::Who(filter) => (View::Who, filter),
         Command::Attention(filter) => (View::Attention, filter),

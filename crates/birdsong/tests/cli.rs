@@ -1403,7 +1403,315 @@ fn hooks_report_lock_transitions_without_exposing_target_paths() {
 }
 
 #[test]
-fn linked_git_worktrees_surface_cross_worktree_overlaps() {
+fn observes_actual_cargo_builds_in_both_profiles() {
+    let mut f = Fixture::new();
+    fs::write(
+        f.root.join("Cargo.toml"),
+        "[package]\nname='probe_fixture'\nversion='0.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::create_dir(f.root.join("src")).unwrap();
+    fs::write(f.root.join("src/lib.rs"), "").unwrap();
+    // Cargo owns the lock. Keep the build alive until the observer samples it.
+    fs::write(
+        f.root.join("build.rs"),
+        r#"
+        fn main() {
+            std::fs::write("building", "").unwrap();
+            let start = std::time::Instant::now();
+            while !std::path::Path::new("release-build").exists() {
+                assert!(start.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    f.start();
+    for release in [false, true] {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.current_dir(&f.root).args([
+            "build",
+            "--offline",
+            "--quiet",
+            "--target-dir",
+            "target",
+        ]);
+        if release {
+            cargo.arg("--release");
+        }
+        let mut build = cargo.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !f.root.join("building").exists() {
+            assert!(
+                build.try_wait().unwrap().is_none(),
+                "fixture build exited early"
+            );
+            assert!(Instant::now() < deadline, "fixture build timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let observation = f.query(&["observe", "--once"]);
+        fs::write(f.root.join("release-build"), "").unwrap();
+        assert!(build.wait().unwrap().success());
+        assert_eq!(
+            observation["observations"][0]["locks"],
+            json!(["cargo_build"])
+        );
+        assert_eq!(
+            f.query(&["observe", "--once"])["observations"][0]["locks"],
+            json!([])
+        );
+        assert_eq!(f.query(&["locks"])["locks"], json!([]));
+        fs::remove_file(f.root.join("building")).unwrap();
+        fs::remove_file(f.root.join("release-build")).unwrap();
+    }
+}
+
+#[test]
+fn hooks_and_unreadable_probes_cannot_clear_another_target() {
+    let mut f = Fixture::new();
+    fs::write(f.root.join("Cargo.toml"), "[workspace]").unwrap();
+    let custom = f.root.join("custom-target");
+    fs::create_dir_all(custom.join("debug")).unwrap();
+    let path = custom.join("debug/.cargo-lock");
+    let holder = fs::File::create(&path).unwrap();
+    holder.lock().unwrap();
+    f.start();
+    let live = Live::open(&f, &["subscribe", "--events", "locks"]);
+    assert_eq!(live.next()["events"], json!([]));
+    let observe = || {
+        let result = f
+            .command()
+            .env("CARGO_TARGET_DIR", &custom)
+            .args(["observe", "--once", "--json"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(
+        observe()["data"]["observations"][0]["locks"],
+        json!(["cargo_build"])
+    );
+    let acquired = live.next();
+    let id = &acquired["events"][0]["target_id"];
+    assert_eq!(id.as_str().unwrap().len(), 16);
+    let alias = f.root.join("alias");
+    symlink(&custom, &alias).unwrap();
+    assert!(
+        f.command()
+            .env("CARGO_TARGET_DIR", alias)
+            .args(["observe", "--once"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(f.query(&["status"])["locks"], 1);
+    f.hook(CLAUDE, "SessionStart", json!({}));
+    assert_eq!(f.query(&["locks"])["locks"][0]["target_id"], *id);
+    fs::rename(&path, custom.join("held")).unwrap();
+    symlink(custom.join("held"), &path).unwrap();
+    assert_eq!(
+        observe()["data"]["observations"][0]["checked"],
+        json!(["git_index"])
+    );
+    assert_eq!(f.query(&["status"])["locks"], 1);
+    fs::remove_file(&path).unwrap();
+    holder.unlock().unwrap();
+    observe();
+    let released = live.next();
+    assert_eq!(released["events"][0]["target_id"], *id);
+    assert_eq!(released["events"][0]["held"], false);
+}
+
+#[test]
+fn embedded_observer_renews_locks_beyond_short_session_leases() {
+    let mut f = Fixture::new();
+    fs::write(f.root.join(".git/index.lock"), "").unwrap();
+    f.server = Some(
+        f.command()
+            .args(["serve", "--observe", ".", "--lease-secs", "2"])
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f.command().arg("status").output().unwrap().status.success() {
+        assert!(Instant::now() < deadline, "collector readiness timeout");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Wait for a real renewal. A spurious expiry/reacquisition would reset held_ms.
+    loop {
+        let data = f.query(&["locks"]);
+        let lock = &data["locks"][0];
+        assert_eq!(lock["kind"], "git_index");
+        let age = lock["age_ms"].as_u64().unwrap();
+        let held = lock["held_ms"].as_u64().unwrap();
+        if held >= 4000 && age < held {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no renewal before deadline");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(f.query(&["status"])["expired"], 0);
+}
+
+#[test]
+fn special_files_do_not_block_collector_startup() {
+    let f = Fixture::new();
+    fs::write(f.root.join("Cargo.toml"), "[workspace]").unwrap();
+    fs::create_dir_all(f.root.join("target/debug")).unwrap();
+    let pipe = f.root.join("target/debug/.cargo-lock");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    symlink(&pipe, f.root.join("target/debug/.cargo-build-lock")).unwrap();
+    let mut child = f
+        .command()
+        .args([
+            "serve",
+            "--observe",
+            ".",
+            "--watch",
+            "--count",
+            "1",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("collector blocked opening a special file");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let frame: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(frame["data"]["locks"], json!([]));
+}
+
+#[test]
+fn cargo_build_lock_observation_surfaces_contention_and_release_end_to_end() {
+    let mut f = Fixture::new();
+    fs::write(f.root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let target = f.root.join("target/debug");
+    fs::create_dir_all(&target).unwrap();
+    let lock_path = target.join(".cargo-lock");
+
+    // Hold a real exclusive OS lock simulating an active Cargo build.
+    let holder = fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+
+    // `serve --watch --observe . --count 1` immediately sees the lock on its baseline.
+    let watch_out = f
+        .command()
+        .args([
+            "serve",
+            "--watch",
+            "--observe",
+            ".",
+            "--count",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(watch_out.status.success(), "{watch_out:?}");
+    let baseline_frame: Value = serde_json::from_slice(&watch_out.stdout).unwrap();
+    assert_eq!(baseline_frame["data"]["locks"][0]["kind"], "cargo_build");
+    assert_eq!(baseline_frame["data"]["locks"][0]["origin"], "build_lock");
+
+    // Release and start a regular collector to exercise observe + subscribe + contention.
+    holder.unlock().unwrap();
+    drop(holder);
+    f.start();
+    let live = Live::open(&f, &["subscribe", "--events", "locks"]);
+    assert_eq!(live.next()["events"], json!([]));
+
+    // Re-acquire exclusive lock and report via `birdsong observe --repo . --once`.
+    let holder = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+
+    let obs = f.query(&["observe", "--repo", ".", "--once"]);
+    assert_eq!(obs["observations"][0]["locks"], json!(["cargo_build"]));
+
+    let acquired = live.next();
+    assert_eq!(acquired["events"][0]["kind"], "lock");
+    assert_eq!(acquired["events"][0]["lock"], "cargo_build");
+    assert_eq!(acquired["events"][0]["origin"], "build_lock");
+    assert_eq!(acquired["events"][0]["held"], true);
+
+    // Two agents running tools in the locked workspace trigger contention.
+    f.hook(
+        CLAUDE,
+        "PreToolUse",
+        json!({"tool_name":"Bash","tool_input":{"command":"cargo test"}}),
+    );
+    f.hook(
+        CODEX,
+        "PreToolUse",
+        json!({"tool_name":"Bash","tool_input":{"command":"cargo clippy"}}),
+    );
+
+    let locks_view = f.query(&["locks", "--repo", "."]);
+    assert_eq!(locks_view["locks"].as_array().unwrap().len(), 1);
+    assert_eq!(locks_view["locks"][0]["kind"], "cargo_build");
+    assert_eq!(locks_view["locks"][0]["possible_contention"], true);
+    assert_eq!(
+        locks_view["locks"][0]["sessions"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(f.query(&["status"])["locks"], 1);
+    assert_eq!(f.query(&["status"])["sessions"], 2);
+
+    let who_plain = f
+        .command()
+        .args(["who", "--color", "never"])
+        .output()
+        .unwrap();
+    assert!(who_plain.status.success());
+    let who_text = String::from_utf8(who_plain.stdout).unwrap();
+    assert!(who_text.contains("cargo build lock"), "{who_text}");
+    assert!(who_text.contains("(possible contention)"), "{who_text}");
+
+    assert_eq!(f.query(&["who", "--file", "unrelated"])["locks"], json!([]));
+    let filtered = f.query(&["subscribe", "--file", "unrelated", "--count", "1"]);
+    assert_eq!(filtered["events"], json!([]));
+
+    // Releasing the lock immediately clears it across observe, locks and subscribe.
+    holder.unlock().unwrap();
+    drop(holder);
+    let cleared_obs = f.query(&["observe", "--repo", ".", "--once"]);
+    assert_eq!(cleared_obs["observations"][0]["locks"], json!([]));
+
+    let released = live.next();
+    assert_eq!(released["events"][0]["kind"], "lock");
+    assert_eq!(released["events"][0]["lock"], "cargo_build");
+    assert_eq!(released["events"][0]["held"], false);
+    assert_eq!(f.query(&["locks"])["locks"], json!([]));
+}
+
+#[test]
+fn linked_git_worktrees_surface_cross_worktree_overlaps_and_separate_index_locks() {
     let mut f = Fixture::new();
     let main_repo = f.root.join("main-repo");
     let linked = f.root.join("feat-wt");
@@ -1463,4 +1771,21 @@ fn linked_git_worktrees_surface_cross_worktree_overlaps() {
         .unwrap();
     let text = String::from_utf8(plain.stdout).unwrap();
     assert!(text.contains("[also in"), "{text}");
+
+    // Git index.lock in the linked worktree is attributed solely to the linked worktree.
+    fs::write(wt_git.join("index.lock"), b"").unwrap();
+    let obs = f.query(&[
+        "observe",
+        "--repo",
+        main_repo.to_str().unwrap(),
+        "--repo",
+        linked.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_eq!(obs["observations"][0]["locks"], json!([]));
+    assert_eq!(obs["observations"][1]["locks"], json!(["git_index"]));
+    let locks = f.query(&["locks"]);
+    assert_eq!(locks["locks"].as_array().unwrap().len(), 1);
+    assert_eq!(locks["locks"][0]["kind"], "git_index");
+    assert_eq!(locks["locks"][0]["origin"], "git_probe");
 }

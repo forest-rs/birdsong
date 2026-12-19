@@ -10,8 +10,11 @@ and `--json` options as `watch`. Filters affect only the display. The
 collector still accepts reports and queries across all workspaces.
 Reaching `--count` stops the combined process.
 
-Hooks check Cargo locks in the debug and release profiles and the Git index
-in their worktree. A keyed target ID distinguishes Cargo output directories.
+Pass one or more `--observe DIR` paths to `serve` (or run `birdsong observe --repo DIR`)
+to continuously probe local checkouts for active Cargo build locks
+(`target/debug` and `target/release`, honoring `CARGO_TARGET_DIR`) and Git index locks
+(`<git-dir>/index.lock`) using non-blocking advisory lock checks. Hooks also
+perform a non-blocking lock probe automatically when reporting.
 
 The collector starts empty and keeps observations in memory. Its default
 socket is `~/.birdsong/collector.sock`. To isolate a group of clients, set
@@ -82,6 +85,7 @@ birdsong who --file src/lib.rs --json
 birdsong attention --repo .
 birdsong conflicts --repo . --json
 birdsong locks --repo . --json
+birdsong observe --repo . --once --json
 birdsong watch --interval 2 --count 3 --json
 ```
 
@@ -101,6 +105,14 @@ birdsong watch --interval 2 --count 3 --json
   `possible_contention` flags two or more sessions using tools, or one
   using a tool alongside a lock observed for at least 15 seconds. File
   filters exclude workspace locks from both rosters and subscriptions.
+- `observe` polls each `--repo DIR` every second by default. Use
+  `--interval-ms` (50–4000) or `--once` for a single sample. In JSON,
+  `checked` lists successful probes and `locks` lists positive readings.
+  Only a successful negative check clears its own observation. Otherwise
+  it expires 15 seconds after the last positive sample, independently of
+  the session lease. A keyed `target_id` distinguishes Cargo target
+  directories in the same checkout without sharing paths. Custom profiles,
+  cross-target layouts and Cargo configuration files are outside this probe.
 - `attention` shows sessions whose latest signal was a permission request or
   reported failure, plus possible lock contention in scope. The next signal can replace it. Check the host to confirm
   whether a decision is still pending.

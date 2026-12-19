@@ -294,7 +294,9 @@ impl Roster {
                 View::Who => "No recent signals in this view.\n",
                 View::Attention => "No reported failures or permission requests.\n",
                 View::Conflicts => "No shared edits observed. File reporting is opt-in.\n",
-                View::Locks => "No active build or git locks observed.\n",
+                View::Locks => {
+                    "No active build or git locks observed.\nRun 'birdsong serve --observe .' or 'birdsong observe --repo .' to monitor locks.\n"
+                }
             });
         }
         if self.view != View::Locks && self.sessions_with_files_disabled > 0 {

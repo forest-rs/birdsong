@@ -102,6 +102,10 @@ birdsong status --json
 birdsong subscribe --repo . --events attention,conflicts,locks --json
 ```
 
+To continuously watch Cargo build locks (`target/debug` and `target/release`) and Git index
+locks (`index.lock`) without extra hooks, pass `--observe DIR` to `serve`
+(for example `birdsong serve --watch --observe .`) or run `birdsong observe --repo .`.
+
 Use `watch` for a live roster or `subscribe` for a stream of changes.
 A subscription starts with the current state, then reports matching
 transitions as they happen. [See the event format](docs/cli.md#subscribe-to-changes).
