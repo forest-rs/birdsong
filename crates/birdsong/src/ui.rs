@@ -123,9 +123,18 @@ pub(crate) fn status(s: &Status, output: Output) -> String {
     let bold = palette.bold();
     let muted = palette.muted();
     let indent = "  ";
+    let locks = if s.locks > 0 {
+        format!(
+            "  ·  {} {}",
+            s.locks,
+            if s.locks == 1 { "lock" } else { "locks" }
+        )
+    } else {
+        String::new()
+    };
     let mut text = format!(
         "{title}    {ok}Online{ok:#} for {}\n\n\
-        {indent}{muted}Roster    {muted:#}  {bold}{}{bold:#}  ·  {} {}  ·  sequence {}\n\
+        {indent}{muted}Roster    {muted:#}  {bold}{}{bold:#}{locks}  ·  {} {}  ·  sequence {}\n\
         {indent}{muted}Retention {muted:#}  {} session lease  ·  {} edit window  ·  {} approval lease\n\
         {indent}{muted}Activity  {muted:#}  {} recorded  ·  {} refreshed  ·  {} expired  ·  {} retracted",
         duration(s.uptime_ms),

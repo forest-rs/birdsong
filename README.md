@@ -97,8 +97,9 @@ shared edit never grants a lock.
 birdsong who --repo .
 birdsong attention --repo .
 birdsong conflicts --repo .
+birdsong locks --repo .
 birdsong status --json
-birdsong subscribe --repo . --events attention,conflicts --json
+birdsong subscribe --repo . --events attention,conflicts,locks --json
 ```
 
 Use `watch` for a live roster or `subscribe` for a stream of changes.

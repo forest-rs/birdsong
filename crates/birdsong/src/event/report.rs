@@ -88,5 +88,7 @@ pub(crate) fn report(
         phase,
         files_enabled: share_files,
         edits: edits.into_iter().collect(),
+        intents: Vec::new(),
+        locks: None,
     })
 }

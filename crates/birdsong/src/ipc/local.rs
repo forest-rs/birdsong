@@ -167,7 +167,8 @@ fn handle(store: &mut Collector, request: Request, now: u64) -> Result<Reply> {
     store.maintenance(now);
     Ok(Reply::Single(match request {
         Request::Report(event) => Response::Received(store.apply(event, now)?),
-        Request::Roster(scope) => Response::Roster(store.rows(scope, now)),
+        Request::Observe(observation) => Response::Observed(store.observe(observation, now)?),
+        Request::Roster(scope) => Response::Roster(store.snapshot(scope, now)),
         Request::Status => Response::Status(store.status(now)),
         Request::Watch(request) => return store.watch(request, now).map(Reply::Stream),
     }))

@@ -46,6 +46,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut cmd = Command::new(CLI);
         cmd.env_remove("BIRDSONG_REMOTE")
+            .env_remove("CARGO_TARGET_DIR")
             .env("BIRDSONG_HOME", self.root.join("home"))
             .current_dir(&self.root);
         cmd
@@ -122,7 +123,7 @@ impl Fixture {
             .env("PATH", Path::new(CLI).parent().unwrap())
             .env("BIRDSONG_HOME", self.root.join("home"))
             .env_remove("BIRDSONG_REMOTE")
-            .env_remove("BIRDSONG_REMOTE")
+            .env_remove("CARGO_TARGET_DIR")
             .env("BIRDSONG_FILES", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1374,4 +1375,67 @@ fn antigravity_plugin_lifecycle_and_hooks_work_end_to_end() {
         fs::read(agy_config.join("config.json")).unwrap(),
         config_bytes
     );
+}
+
+#[test]
+fn linked_git_worktrees_surface_cross_worktree_overlaps() {
+    let mut f = Fixture::new();
+    let main_repo = f.root.join("main-repo");
+    let linked = f.root.join("feat-wt");
+    let wt_git = main_repo.join(".git/worktrees/feat-wt");
+    fs::create_dir_all(&wt_git).unwrap();
+    fs::create_dir_all(main_repo.join("src")).unwrap();
+    fs::create_dir_all(linked.join("src")).unwrap();
+    fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .unwrap();
+    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+    f.start();
+
+    // Two agents editing the same file in sibling worktrees of one Git repository.
+    f.report(
+        &["claude", "--files"],
+        &json!({
+            "version": 1,
+            "session_id": "s-main",
+            "cwd": main_repo,
+            "phase": "editing",
+            "edits": ["src/lib.rs"]
+        }),
+        true,
+    );
+    f.report(
+        &["codex", "--files"],
+        &json!({
+            "version": 1,
+            "session_id": "s-wt",
+            "cwd": linked,
+            "phase": "editing",
+            "edits": ["src/lib.rs"]
+        }),
+        true,
+    );
+
+    let conflicts = f.query(&["conflicts"]);
+    assert_eq!(conflicts["conflicts"], json!([]));
+    assert_eq!(conflicts["worktree_overlaps"].as_array().unwrap().len(), 1);
+    assert_eq!(conflicts["worktree_overlaps"][0]["file"], "src/lib.rs");
+    assert_eq!(
+        conflicts["worktree_overlaps"][0]["workspaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let plain = f
+        .command()
+        .args(["conflicts", "--color", "never"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("[also in"), "{text}");
 }

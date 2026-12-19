@@ -12,6 +12,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::Identity;
+use crate::probe::{Reading, resolve_git_dirs};
 use crate::{Error, Result};
 
 mod report;
@@ -117,6 +118,9 @@ impl Session {
 pub(crate) struct Workspace {
     pub(crate) name: String,
     pub(crate) id: String,
+    /// Hashed shared Git common directory (`commondir`), linking sibling worktrees of one repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repo_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,13 +159,43 @@ impl Phase {
 pub(crate) struct Signal {
     pub(crate) phase: Phase,
     pub(crate) files_enabled: bool,
+    /// Collector clock timestamp when the current phase began (survives same-phase refreshes).
+    #[serde(default)]
+    pub(crate) since_ms: u64,
 }
 
-ruthere_wire::impl_wire_extension!(Signal);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LockSignal {
+    /// Collector clock timestamp when the lock was first observed held.
+    #[serde(default)]
+    pub(crate) since_ms: u64,
+}
 
-impl ruthere::ExtensionFacet for Signal {
-    type Kind = ();
-    fn kind(&self) {}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FacetKind {
+    Session,
+    Lock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Facet {
+    Session(Signal),
+    Lock(LockSignal),
+}
+
+ruthere_wire::impl_wire_extension!(Facet);
+
+impl ruthere::ExtensionFacet for Facet {
+    type Kind = FacetKind;
+
+    fn kind(&self) -> FacetKind {
+        match self {
+            Self::Session(_) => FacetKind::Session,
+            Self::Lock(_) => FacetKind::Lock,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -172,6 +206,12 @@ pub(crate) struct Event {
     pub(crate) phase: Phase,
     pub(crate) files_enabled: bool,
     pub(crate) edits: Vec<String>,
+    /// Files about to be edited (`PreToolUse` intent), cleared on completion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) intents: Vec<String>,
+    /// Opportunistically probed local workspace locks when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) locks: Option<Vec<Reading>>,
 }
 
 pub(crate) fn workspace(identity: &Identity, cwd: &Path) -> Result<(Workspace, PathBuf)> {
@@ -201,10 +241,13 @@ pub(crate) fn workspace(identity: &Identity, cwd: &Path) -> Result<(Workspace, P
         name.push_str(" @ ");
         name.push_str(device);
     }
+    let repo_id = resolve_git_dirs(root)
+        .map(|(_, common)| identity.handle(b"repo", &[common.as_os_str().as_encoded_bytes()]));
     Ok((
         Workspace {
             name,
             id: identity.handle(b"workspace", &[root.as_os_str().as_encoded_bytes()]),
+            repo_id,
         },
         root.to_owned(),
     ))
@@ -375,7 +418,11 @@ fn antigravity_edit_paths(
     files.into_iter().collect()
 }
 
-fn normalize_antigravity(identity: &Identity, bytes: &[u8], share_files: bool) -> Result<Event> {
+fn normalize_antigravity(
+    identity: &Identity,
+    bytes: &[u8],
+    share_files: bool,
+) -> Result<(Event, PathBuf, PathBuf)> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Error::invalid(
             "Expected an Antigravity hook object with conversationId, cwd and hookEventName",
@@ -432,13 +479,18 @@ fn normalize_antigravity(identity: &Identity, bytes: &[u8], share_files: bool) -
         },
         _ => return Err(Error::invalid("Unsupported hook event")),
     };
-    let (workspace, root) = workspace(identity, &cwd)?;
+    let (workspace, workspace_root) = workspace(identity, &cwd)?;
     let edits = if share_files && event == "PostToolUse" && !failed_tool {
-        antigravity_edit_paths(input.tool_call.as_ref(), &cwd, &root)
+        antigravity_edit_paths(input.tool_call.as_ref(), &cwd, &workspace_root)
     } else {
         Vec::new()
     };
-    let root = input
+    let intents = if share_files && event == "PreToolUse" {
+        antigravity_edit_paths(input.tool_call.as_ref(), &cwd, &workspace_root)
+    } else {
+        Vec::new()
+    };
+    let root_id = input
         .root_conversation_id
         .as_deref()
         .filter(|id| !id.trim().is_empty())
@@ -446,24 +498,30 @@ fn normalize_antigravity(identity: &Identity, bytes: &[u8], share_files: bool) -
     let session = Session::new(
         identity,
         Harness::Builtin(Host::Antigravity),
-        root,
-        (root != input.conversation_id).then_some(input.conversation_id.as_str()),
+        root_id,
+        (root_id != input.conversation_id).then_some(input.conversation_id.as_str()),
     );
-    Ok(Event {
-        session,
-        workspace,
-        phase,
-        files_enabled: share_files,
-        edits,
-    })
+    Ok((
+        Event {
+            session,
+            workspace,
+            phase,
+            files_enabled: share_files,
+            edits,
+            intents,
+            locks: None,
+        },
+        cwd,
+        workspace_root,
+    ))
 }
 
-pub(crate) fn normalize(
+fn normalize_inner(
     identity: &Identity,
     host: Host,
     reader: impl Read,
     share_files: bool,
-) -> Result<Event> {
+) -> Result<(Event, PathBuf, PathBuf)> {
     let bytes = read_input(reader)?;
     if host == Host::Antigravity {
         return normalize_antigravity(identity, &bytes, share_files);
@@ -502,13 +560,33 @@ pub(crate) fn normalize(
     } else {
         Vec::new()
     };
+    let intents = if share_files && event == "PreToolUse" {
+        edit_paths(&input, &root)
+    } else {
+        Vec::new()
+    };
     let agent = if event == "SessionEnd" { None } else { child };
     let session = Session::new(identity, Harness::Builtin(host), &input.session_id, agent);
-    Ok(Event {
-        session,
-        workspace,
-        phase,
-        files_enabled: share_files,
-        edits,
-    })
+    Ok((
+        Event {
+            session,
+            workspace,
+            phase,
+            files_enabled: share_files,
+            edits,
+            intents,
+            locks: None,
+        },
+        input.cwd,
+        root,
+    ))
+}
+
+pub(crate) fn normalize(
+    identity: &Identity,
+    host: Host,
+    reader: impl Read,
+    share_files: bool,
+) -> Result<Event> {
+    normalize_inner(identity, host, reader, share_files).map(|(event, _, _)| event)
 }

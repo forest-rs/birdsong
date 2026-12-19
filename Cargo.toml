@@ -11,6 +11,7 @@ repository = "https://github.com/forest-rs/birdsong"
 [workspace.dependencies]
 blake3 = "1.8"
 clap = { features = ["derive", "env"], version = "4.5" }
+libc = "0.2"
 mdns-sd = { default-features = false, features = ["async"], version = "0.23" }
 ruthere = "0.1.1"
 ruthere_wire = "0.1.1"

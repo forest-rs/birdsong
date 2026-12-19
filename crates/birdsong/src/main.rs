@@ -18,6 +18,7 @@ mod identity;
 mod ipc;
 mod model;
 mod plugins;
+mod probe;
 mod replication;
 mod stream;
 mod ui;
@@ -114,6 +115,8 @@ enum Command {
     Attention(Filter),
     /// Find multiple sessions that recently edited the same file.
     Conflicts(Filter),
+    /// Show active Cargo build locks and Git index locks.
+    Locks(Filter),
     /// Refresh the roster until interrupted.
     Watch(WatchOptions),
     /// Stream a baseline and live changes, optionally as newline-delimited JSON.
@@ -125,7 +128,7 @@ enum Command {
             long,
             value_enum,
             value_delimiter = ',',
-            default_value = "presence,attention,conflicts"
+            default_value = "presence,attention,conflicts,locks"
         )]
         events: Vec<stream::Family>,
         /// Stop after N output batches, including the baseline.
@@ -299,6 +302,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Who(filter) => (View::Who, filter),
         Command::Attention(filter) => (View::Attention, filter),
         Command::Conflicts(filter) => (View::Conflicts, filter),
+        Command::Locks(filter) => (View::Locks, filter),
         Command::Watch(display) => {
             let client = client()?;
             let selection = display.filter.resolve(&client.identity()?)?;
@@ -324,11 +328,16 @@ fn run(cli: Cli) -> Result<()> {
     };
     let client = client()?;
     let selection = filter.resolve(&client.identity()?)?;
-    let Response::Roster(rows) = client.call(Request::Roster(selection.workspace))? else {
+    let Response::Roster(snapshot) = client.call(Request::Roster(selection.workspace))? else {
         return Err(Error::invalid("Expected a roster"));
     };
     show(
-        Roster::select(rows, view, selection.file.as_deref()),
+        Roster::select(
+            snapshot.rows,
+            snapshot.locks,
+            view,
+            selection.file.as_deref(),
+        ),
         false,
         output,
     )

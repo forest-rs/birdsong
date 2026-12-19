@@ -78,18 +78,28 @@ birdsong who --repo . --json
 birdsong who --file src/lib.rs --json
 birdsong attention --repo .
 birdsong conflicts --repo . --json
+birdsong locks --repo . --json
 birdsong watch --interval 2 --count 3 --json
 ```
 
-- `who` lists recent sessions. Without filters, queries cover every reporting
+- `who` lists recent sessions and any active build or Git locks. Without filters, queries cover every reporting
   workspace on this collector. `--repo DIR` finds the nearest checkout root,
   including a Git worktree. Outside Git, the directory is its own workspace.
-  Distinct checkouts stay separate even if they have the same name.
-- `--file PATH` filters recent edits. Relative paths start at `--repo DIR` or
-  the current directory. `conflicts` finds shared paths within one checkout.
-  Treat these as recent observations. They confer no ownership or lock.
+  Distinct checkouts stay separate even if they have the same name, while
+  linked Git worktrees share a hashed `repo_id` so unscoped queries can flag
+  cross-worktree file overlaps (`worktree_overlaps`).
+- `--file PATH` filters recent edits and pending `PreToolUse` edit intents.
+  Relative paths start at `--repo DIR` or the current directory. `conflicts`
+  finds shared paths within one checkout and across linked worktrees of the
+  same repository. Treat these as recent observations. They confer no ownership or lock.
+- `locks` shows workspace observations. `held_ms` measures time since the
+  first positive sample. Git can leave a stale index file. Birdsong cannot
+  identify a lock owner or tell whether a particular tool is waiting.
+  `possible_contention` flags two or more sessions using tools, or one
+  using a tool alongside a lock observed for at least 15 seconds. File
+  filters exclude workspace locks from both rosters and subscriptions.
 - `attention` shows sessions whose latest signal was a permission request or
-  reported failure. The next signal can replace it. Check the host to confirm
+  reported failure, plus possible lock contention in scope. The next signal can replace it. Check the host to confirm
   whether a decision is still pending.
 - `status` reports uptime, limits, sequence, entries and lifecycle counts.
   `watch` and `serve --watch` redraw the roster on changes. `--interval`
@@ -125,16 +135,17 @@ an attention change follow.
 {"version":1,"ok":true,"data":{"kind":"delta","sequence":1,"events":[{"kind":"attention","workspace":{"name":"forest","id":"1234567890abcdef"},"session":{"host":"codex","id":"abcdef1234567890"},"phase":"permission_requested"}]}}
 ```
 
-All three families are enabled by default. Keys include the workspace ID.
+All four families are enabled by default. Keys include the workspace ID.
 A session key includes the host, session ID and optional agent handle.
 
 | `--events` family | Event kind and key | How to apply the event |
 | --- | --- | --- |
-| `presence` | `presence` per session | Replace `state` with its `phase`, `files_enabled` and `files`. A null state removes the session from this view. |
+| `presence` | `presence` per session | Replace `state` with its `phase`, `files_enabled`, `files` and optional `pending_files`. A null state removes the session from this view. |
 | `attention` | `attention` per session | Set `phase` to `permission_requested` or `failed`. A null phase clears attention. |
-| `conflicts` | `conflict` per relative `file` | Replace `sessions` with the current participants. An empty list clears the overlap. |
+| `conflicts` | `conflict` per relative `file` | Replace `sessions` with the current participants (including pending edit intents). An empty list clears the overlap. |
+| `locks` | `lock` per `(workspace, lock, target_id?)` | `held: true` starts an observation. `held: false` ends it on release or expiry. |
 
-`--file` restricts results to sessions with a recent edit to that file.
+`--file` restricts results to sessions with a recent or pending edit to that file.
 Leaving a view can mean expiry, a checkout change or disabled sharing.
 A cleared alert does not prove that a human approved anything or that
 a file is free. Repeated observations refresh leases silently. They now advance the
@@ -156,12 +167,12 @@ Successful queries write one JSON object per sample to stdout. For example,
 a healthy collector with an empty roster returns
 
 ```json
-{"version":1,"ok":true,"data":{"view":"who","sessions":[],"sessions_with_files_disabled":0,"conflicts":[]}}
+{"version":1,"ok":true,"data":{"view":"who","sessions":[],"sessions_with_files_disabled":0,"conflicts":[],"locks":[]}}
 ```
 
-Each row carries workspace name and ID, host and session handle, optional
-subagent handle, phase, `age_ms`, `expires_in_ms`, `files_enabled` and
-`recent_edits` with per-file ages. Handles are pseudonyms scoped to the
+Each row carries workspace name, ID and optional Git `repo_id`, host and session handle, optional
+subagent handle, phase, `age_ms`, `phase_age_ms` (time in the current phase, preserved across same-phase refreshes), `expires_in_ms`, `files_enabled`,
+`recent_edits` and optional `pending_edits` (`PreToolUse` edit intents) with per-file ages. Handles are pseudonyms scoped to the
 collector home. `sessions_with_files_disabled` counts sessions in workspace scope
 before filtering. Zero conflicts cannot prove exclusive access.
 
@@ -177,9 +188,11 @@ socket or sandbox access. To check a hook directly, pipe one host event to
 ## What the signals mean
 
 The collector uses the [ruthere](https://crates.io/crates/ruthere)
-store. A session is the subject, the checkout is the context, the host is
-the origin and recent edits have separate file resources. The collector
-timestamps signals on arrival and expires them using its monotonic clock.
+store. Each session or workspace lock is a subject, the checkout is the context,
+each signal carries an independent observation origin (`hook`, `build_lock` or
+`git_probe`), and completed edits and pending `PreToolUse` edit intents have
+separate file resources. The collector timestamps signals on arrival and expires
+them using its monotonic clock.
 
 | Signal | Effect |
 | --- | --- |

@@ -14,6 +14,12 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 ### Added
 
+- Link sibling Git worktrees via a hashed `repo_id` so unscoped `conflicts` and
+  `who` queries highlight cross-worktree file overlaps (`worktree_overlaps`).
+- Publish short-lived `PreToolUse` edit intents (`pending_edits`) when file
+  sharing is enabled and retract them atomically on completion.
+- Preserve `phase_age_ms` and lock `held_ms` across same-phase refreshes and
+  lease heartbeats using independent `ruthere` observation origins.
 - Install the Antigravity plugin to report sessions, tool activity and failures.
   Subagents share the parent session handle when available.
 - Connect paired machines with WebTransport and optional mDNS discovery.

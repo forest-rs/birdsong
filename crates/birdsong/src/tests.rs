@@ -7,6 +7,7 @@ use super::*;
 use clap::CommandFactory;
 use event::{Event, Harness, Host, Phase};
 use identity::Identity;
+use probe::Reading;
 use serde_json::json;
 
 fn signal(host: Host, name: &str, files: bool) -> Event {
@@ -168,6 +169,8 @@ fn capacity_rejection_keeps_the_current_session_and_existing_entries() {
             phase: initial.phase,
             files_enabled: true,
             edits: Vec::new(),
+            intents: Vec::new(),
+            locks: None,
         };
         event.session.id = format!("{n:016x}");
         store.apply(event, 0).unwrap();
@@ -690,4 +693,313 @@ fn antigravity_hooks_preserve_privacy_phases_and_identity() {
         event::normalize(&Identity::TEST, Host::Antigravity, bad.as_slice(), false).unwrap_err();
     assert_eq!(err.code, Code::InvalidInput);
     assert!(!err.message.contains("private-secret"));
+}
+
+fn cargo_reading(held: bool) -> Reading {
+    Reading {
+        id: probe::LockId::CargoBuild("0123456789abcdef".into()),
+        held,
+    }
+}
+
+#[test]
+fn lock_observations_preserve_held_duration_and_isolate_from_session_retractions() {
+    use crate::probe::{LockKind, LockObservation, ObservationOrigin};
+
+    let mut store = Collector::new(100, 30);
+    let workspace = signal(Host::Claude, "SessionStart", false).workspace;
+
+    // Duplicate lock kinds are rejected before mutating state.
+    let dup = LockObservation {
+        workspace: workspace.clone(),
+        locks: vec![cargo_reading(true), cargo_reading(true)],
+    };
+    assert_eq!(store.observe(dup, 5).unwrap_err().code, Code::InvalidInput);
+    assert_eq!(store.status(5).sequence, 0);
+
+    // Acquiring a lock records BuildLock origin without inflating session count.
+    let acquired = store
+        .observe(
+            LockObservation {
+                workspace: workspace.clone(),
+                locks: vec![cargo_reading(true)],
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(acquired.locks, vec![LockKind::CargoBuild]);
+    assert_eq!(store.status(10).sessions, 0);
+    assert_eq!(store.status(10).locks, 1);
+
+    // Starting and ending a session in the same workspace never disturbs the lock.
+    store
+        .apply(signal(Host::Claude, "SessionStart", false), 15)
+        .unwrap();
+    store
+        .apply(signal(Host::Claude, "SessionEnd", false), 20)
+        .unwrap();
+    assert_eq!(store.status(20).sessions, 0);
+    assert_eq!(store.status(20).locks, 1);
+
+    // Refreshing the held lock preserves its initial acquisition timestamp.
+    store
+        .observe(
+            LockObservation {
+                workspace: workspace.clone(),
+                locks: vec![cargo_reading(true)],
+            },
+            50,
+        )
+        .unwrap();
+    let locks = store.locks(Some(workspace.clone()), 55);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].id.kind(), LockKind::CargoBuild);
+    assert_eq!(locks[0].origin, ObservationOrigin::BuildLock);
+    assert_eq!(locks[0].held_ms, 45);
+    assert_eq!(locks[0].age_ms, 5);
+
+    // Releasing the lock retracts it immediately, and repeated empty probes cause zero churn.
+    let released = store
+        .observe(
+            LockObservation {
+                workspace: workspace.clone(),
+                locks: vec![cargo_reading(false)],
+            },
+            60,
+        )
+        .unwrap();
+    assert!(store.locks(None, 60).is_empty());
+    assert_eq!(store.status(60).locks, 0);
+    let idle = store
+        .observe(
+            LockObservation {
+                workspace: workspace.clone(),
+                locks: vec![cargo_reading(false)],
+            },
+            70,
+        )
+        .unwrap();
+    assert_eq!(idle.sequence, released.sequence);
+
+    // Unrefreshed locks expire cleanly when their lease elapses.
+    store
+        .observe(
+            LockObservation {
+                workspace,
+                locks: vec![Reading {
+                    id: probe::LockId::GitIndex,
+                    held: true,
+                }],
+            },
+            80,
+        )
+        .unwrap();
+    assert_eq!(store.status(80).locks, 1);
+    store.maintenance(180);
+    assert_eq!(store.status(180).locks, 1);
+    store.maintenance(80 + collector::LOCK_LEASE_MS);
+    assert_eq!(store.status(80 + collector::LOCK_LEASE_MS).locks, 0);
+}
+
+#[test]
+fn pre_tool_use_edit_intents_publish_and_clear_on_post_tool_use() {
+    let mut store = Collector::new(100, 30);
+
+    // File sharing off emits no intents.
+    assert!(signal(Host::Claude, "PreToolUse", false).intents.is_empty());
+
+    // PreToolUse with file sharing emits a pending intent without claiming a completed edit.
+    let pre = signal(Host::Claude, "PreToolUse", true);
+    assert!(pre.edits.is_empty());
+    assert_eq!(pre.intents.len(), 1);
+    store.apply(pre, 10).unwrap();
+
+    let rows = store.rows(None, 12);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, Phase::Editing);
+    assert!(rows[0].recent_edits.is_empty());
+    assert_eq!(rows[0].pending_edits.len(), 1);
+    assert_eq!(rows[0].pending_edits[0].age_ms, 2);
+
+    // PostToolUse retracts the pending intent and records the completed edit atomically.
+    store
+        .apply(signal(Host::Claude, "PostToolUse", true), 15)
+        .unwrap();
+    let rows = store.rows(None, 16);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].pending_edits.is_empty());
+    assert_eq!(rows[0].recent_edits.len(), 1);
+    assert_eq!(rows[0].recent_edits[0].age_ms, 1);
+
+    // Antigravity PreToolUse populates intents for edit tools only.
+    let cwd = env!("CARGO_MANIFEST_DIR");
+    let agy_edit = json!({
+        "conversationId": "c1",
+        "cwd": cwd,
+        "hookEventName": "PreToolUse",
+        "toolCall": { "name": "edit_file", "args": { "Path": "src/main.rs" } }
+    });
+    let ev = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        agy_edit.to_string().as_bytes(),
+        true,
+    )
+    .unwrap();
+    assert!(ev.edits.is_empty());
+    assert_eq!(ev.intents.len(), 1);
+    assert!(ev.intents[0].ends_with("src/main.rs"));
+}
+
+#[test]
+fn phase_age_survives_same_phase_heartbeats_and_resets_on_transition() {
+    let mut store = Collector::new(100, 30).with_approval_lease(600);
+    store
+        .apply(signal(Host::Claude, "PermissionRequest", false), 10)
+        .unwrap();
+    assert_eq!(store.rows(None, 10)[0].phase_age_ms, Some(0));
+
+    // Repeating the same phase refreshes liveness without resetting phase_age_ms.
+    store
+        .apply(signal(Host::Claude, "PermissionRequest", false), 60)
+        .unwrap();
+    let rows = store.rows(None, 80);
+    assert_eq!(rows[0].age_ms, 20);
+    assert_eq!(rows[0].phase_age_ms, Some(70));
+
+    // Moving to a different phase resets phase_age_ms.
+    store
+        .apply(signal(Host::Claude, "PostToolUse", false), 90)
+        .unwrap();
+    let rows = store.rows(None, 95);
+    assert_eq!(rows[0].phase, Phase::Working);
+    assert_eq!(rows[0].age_ms, 5);
+    assert_eq!(rows[0].phase_age_ms, Some(5));
+}
+
+#[test]
+fn wire_mirror_replicates_locks_intents_and_lock_release() {
+    use crate::probe::{LockKind, LockObservation};
+    use crate::replication::{Mirror, Scope};
+
+    let mut store = Collector::new(100, 30);
+    let mut mirror = Mirror::default();
+    let mut stream = store.watch(mirror.begin(&Scope::All), 0).unwrap();
+    let baseline = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(baseline.baseline);
+    assert!(baseline.locks.is_empty());
+
+    let pre = signal(Host::Codex, "PreToolUse", true);
+    let workspace = pre.workspace.clone();
+    store.apply(pre, 10).unwrap();
+    let delta = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(delta.rows[0].pending_edits.len(), 1);
+
+    store
+        .observe(
+            LockObservation {
+                workspace: workspace.clone(),
+                locks: vec![cargo_reading(true)],
+            },
+            20,
+        )
+        .unwrap();
+    let acquired = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(acquired.locks.len(), 1);
+    assert_eq!(acquired.locks[0].id.kind(), LockKind::CargoBuild);
+    assert_eq!(acquired.locks[0].held_ms, 0);
+
+    store
+        .observe(
+            LockObservation {
+                workspace: workspace.clone(),
+                locks: vec![cargo_reading(true)],
+            },
+            50,
+        )
+        .unwrap();
+    let refreshed = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.locks[0].held_ms, 30);
+    assert_eq!(refreshed.locks[0].age_ms, 0);
+
+    store
+        .observe(
+            LockObservation {
+                workspace,
+                locks: vec![cargo_reading(false)],
+            },
+            70,
+        )
+        .unwrap();
+    let released = mirror
+        .apply(stream.packet().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(released.locks.is_empty());
+    assert_eq!(released.removed_locks.len(), 1);
+    assert_eq!(released.removed_locks[0].1.kind(), LockKind::CargoBuild);
+}
+
+#[test]
+fn hiding_file_resources_preserves_an_unchanged_phase() {
+    let mut store = Collector::new(1000, 500);
+    store
+        .apply(signal(Host::Claude, "PostToolUse", true), 10)
+        .unwrap();
+    assert_eq!(store.rows(None, 20)[0].recent_edits.len(), 1);
+    store
+        .apply(signal(Host::Claude, "PostToolUse", false), 50)
+        .unwrap();
+    let row = &store.rows(None, 60)[0];
+    assert!(row.recent_edits.is_empty());
+    assert_eq!(row.phase_age_ms, Some(50));
+    assert_eq!(row.age_ms, 10);
+}
+
+#[test]
+fn independent_targets_expire_and_clear_independently_across_refreshes() {
+    use probe::{LockId, LockObservation};
+    let mut store = Collector::new(2_000, 1_000);
+    let mut hook = signal(Host::Claude, "SessionStart", false);
+    let workspace = hook.workspace.clone();
+    let other = |held| Reading {
+        id: LockId::CargoBuild("fedcba9876543210".into()),
+        held,
+    };
+    let sample = |locks| LockObservation {
+        workspace: workspace.clone(),
+        locks,
+    };
+    store.observe(sample(vec![cargo_reading(true)]), 0).unwrap();
+    hook.locks = Some(vec![other(false)]);
+    store.apply(hook, 1).unwrap();
+    store.observe(sample(vec![]), 2).unwrap();
+    assert_eq!(store.status(2).locks, 1);
+    store.observe(sample(vec![other(true)]), 3).unwrap();
+    assert_eq!(store.status(3).locks, 2);
+    for i in 1..=5 {
+        let now = i * 4000;
+        store.maintenance(now);
+        store
+            .observe(sample(vec![cargo_reading(true)]), now)
+            .unwrap();
+        assert_eq!(store.locks(None, now)[0].held_ms, now);
+    }
+    assert_eq!(store.status(20_000).locks, 1);
+    store
+        .observe(sample(vec![cargo_reading(false)]), 20_001)
+        .unwrap();
+    assert_eq!(store.status(20_001).locks, 0);
 }

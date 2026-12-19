@@ -11,13 +11,14 @@ use serde::Serialize;
 
 use crate::event::{Phase, Session, Workspace};
 use crate::ipc::Remote;
-use crate::model::Batch;
-use crate::model::Row;
+use crate::model::{ActiveLock, Batch, Row};
+use crate::probe::{LockId, LockKind, ObservationOrigin};
 use crate::ui::Output;
 use crate::view::{Roster, View};
 use crate::{Result, emit, show};
 
 type Actor = (Workspace, Session);
+type LockActor = (Workspace, LockId);
 type FileKey = (Workspace, String);
 
 pub(crate) fn watch(
@@ -28,6 +29,7 @@ pub(crate) fn watch(
     output: Output,
 ) -> Result<()> {
     let mut rows: BTreeMap<Actor, (u64, Row)> = BTreeMap::new();
+    let mut locks: BTreeMap<LockActor, (u64, ActiveLock)> = BTreeMap::new();
     let mut clock = (0_u64, Instant::now());
     let mut drawn = 0;
     let mut last_draw = Instant::now();
@@ -38,6 +40,7 @@ pub(crate) fn watch(
             clock = (batch.at_ms, Instant::now());
             if batch.baseline {
                 rows.clear();
+                locks.clear();
             }
             changed = batch.baseline || sequence != Some(batch.sequence);
             sequence = Some(batch.sequence);
@@ -50,6 +53,15 @@ pub(crate) fn watch(
                     (batch.at_ms, row),
                 );
             }
+            for key in batch.removed_locks {
+                locks.remove(&key);
+            }
+            for lock in batch.locks {
+                locks.insert(
+                    (lock.workspace.clone(), lock.id.clone()),
+                    (batch.at_ms, lock),
+                );
+            }
         }
         if !changed && last_draw.elapsed() < Duration::from_secs(interval) {
             continue;
@@ -57,21 +69,38 @@ pub(crate) fn watch(
         let now = clock
             .0
             .saturating_add(u64::try_from(clock.1.elapsed().as_millis()).unwrap_or(u64::MAX));
-        let sample = rows
+        let sample_rows = rows
             .values()
             .map(|(at, row)| {
                 let elapsed = now.saturating_sub(*at);
                 let mut row = row.clone();
                 row.age_ms = row.age_ms.saturating_add(elapsed);
+                if let Some(phase_age) = row.phase_age_ms.as_mut() {
+                    *phase_age = phase_age.saturating_add(elapsed);
+                }
                 row.expires_in_ms = row.expires_in_ms.saturating_sub(elapsed);
                 for edit in &mut row.recent_edits {
+                    edit.age_ms = edit.age_ms.saturating_add(elapsed);
+                }
+                for edit in &mut row.pending_edits {
                     edit.age_ms = edit.age_ms.saturating_add(elapsed);
                 }
                 row
             })
             .collect();
+        let sample_locks = locks
+            .values()
+            .map(|(at, lock)| {
+                let elapsed = now.saturating_sub(*at);
+                let mut lock = lock.clone();
+                lock.held_ms = lock.held_ms.saturating_add(elapsed);
+                lock.age_ms = lock.age_ms.saturating_add(elapsed);
+                lock.expires_in_ms = lock.expires_in_ms.saturating_sub(elapsed);
+                lock
+            })
+            .collect();
         show(
-            Roster::select(sample, View::Who, file.as_deref()),
+            Roster::select(sample_rows, sample_locks, View::Who, file.as_deref()),
             true,
             output,
         )?;
@@ -88,6 +117,7 @@ pub(crate) enum Family {
     Presence,
     Attention,
     Conflicts,
+    Locks,
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize)]
@@ -95,11 +125,17 @@ struct Presence {
     phase: Phase,
     files_enabled: bool,
     files: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pending_files: BTreeSet<String>,
 }
 
 impl Presence {
     fn attention(&self) -> Option<Phase> {
         matches!(self.phase, Phase::PermissionRequested | Phase::Failed).then_some(self.phase)
+    }
+
+    fn all_files(&self) -> BTreeSet<String> {
+        self.files.union(&self.pending_files).cloned().collect()
     }
 }
 
@@ -121,12 +157,23 @@ enum Notice {
         file: String,
         sessions: Vec<Session>,
     },
+    Lock {
+        workspace: Workspace,
+        lock: LockKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        origin: ObservationOrigin,
+        held: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        held_ms: Option<u64>,
+    },
 }
 
 #[derive(Default)]
 struct Projection {
     actors: BTreeMap<Actor, Presence>,
     owners: BTreeMap<FileKey, BTreeSet<Session>>,
+    locks: BTreeMap<LockActor, ObservationOrigin>,
 }
 
 impl Projection {
@@ -141,11 +188,19 @@ impl Projection {
                 .map(|e| e.file)
                 .filter(|f| file.is_none_or(|wanted| wanted == f))
                 .collect();
-            let state = (file.is_none() || !files.is_empty()).then_some(Presence {
-                phase: row.phase,
-                files_enabled: row.files_enabled,
-                files,
-            });
+            let pending_files: BTreeSet<_> = row
+                .pending_edits
+                .into_iter()
+                .map(|e| e.file)
+                .filter(|f| file.is_none_or(|wanted| wanted == f))
+                .collect();
+            let state = (file.is_none() || !files.is_empty() || !pending_files.is_empty())
+                .then_some(Presence {
+                    phase: row.phase,
+                    files_enabled: row.files_enabled,
+                    files,
+                    pending_files,
+                });
             ((row.workspace, row.session), state)
         });
         for (key, new) in removed.chain(updates) {
@@ -170,10 +225,9 @@ impl Projection {
                 });
             }
             if families.contains(&Family::Conflicts) {
-                let empty = BTreeSet::new();
-                let before = old.map_or(&empty, |s| &s.files);
-                let after = new.as_ref().map_or(&empty, |s| &s.files);
-                for path in before.symmetric_difference(after) {
+                let before = old.map_or_else(BTreeSet::new, Presence::all_files);
+                let after = new.as_ref().map_or_else(BTreeSet::new, Presence::all_files);
+                for path in before.symmetric_difference(&after) {
                     let file_key = (workspace.clone(), path.clone());
                     let owners = self.owners.entry(file_key.clone()).or_default();
                     let shared = owners.len() > 1;
@@ -209,6 +263,36 @@ impl Projection {
                 file: key.1,
                 sessions,
             });
+        }
+        // Workspace locks cannot be attributed to an individual file.
+        if file.is_some() || !families.contains(&Family::Locks) {
+            return notices;
+        }
+        for key in batch.removed_locks {
+            if let Some(origin) = self.locks.remove(&key) {
+                notices.push(Notice::Lock {
+                    workspace: key.0,
+                    lock: key.1.kind(),
+                    target_id: key.1.target_id().map(str::to_owned),
+                    origin,
+                    held: false,
+                    held_ms: None,
+                });
+            }
+        }
+        for active in batch.locks {
+            let key = (active.workspace.clone(), active.id.clone());
+            let is_new = self.locks.insert(key, active.origin.clone()).is_none();
+            if is_new {
+                notices.push(Notice::Lock {
+                    workspace: active.workspace,
+                    lock: active.id.kind(),
+                    target_id: active.id.target_id().map(str::to_owned),
+                    origin: active.origin,
+                    held: true,
+                    held_ms: Some(active.held_ms),
+                });
+            }
         }
         notices
     }
@@ -248,6 +332,10 @@ impl Frame {
                             || "left scope".into(),
                             |s| {
                                 let mut label = s.phase.label().to_owned();
+                                for file in &s.pending_files {
+                                    label.push_str("  ·  intent ");
+                                    label.push_str(file);
+                                }
                                 for file in &s.files {
                                     label.push_str("  ·  ");
                                     label.push_str(file);
@@ -290,6 +378,34 @@ impl Frame {
                                 "shared by {}",
                                 sessions.iter().map(actor).collect::<Vec<_>>().join(", ")
                             )
+                        },
+                    ),
+                    Notice::Lock {
+                        workspace,
+                        lock,
+                        origin,
+                        held,
+                        held_ms,
+                        target_id,
+                    } => (
+                        workspace,
+                        if *held {
+                            palette.warn()
+                        } else {
+                            palette.good()
+                        },
+                        target_id.as_ref().map_or_else(
+                            || lock.label().to_owned(),
+                            |id| format!("{} #{id:.8}", lock.label()),
+                        ),
+                        if *held {
+                            format!(
+                                "observed {}  [{}]",
+                                crate::ui::duration(held_ms.unwrap_or(0)),
+                                origin.label()
+                            )
+                        } else {
+                            format!("observation ended  [{}]", origin.label())
                         },
                     ),
                 };

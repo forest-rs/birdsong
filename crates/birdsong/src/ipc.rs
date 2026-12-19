@@ -5,8 +5,8 @@
 
 use crate::event::{Event, Workspace};
 use crate::identity::Identity;
-use crate::model::Batch;
-use crate::model::{Receipt, Row, Status};
+use crate::model::{Batch, ObserveReceipt, Receipt, RosterSnapshot, Status};
+use crate::probe::LockObservation;
 use crate::replication::{Mirror, Packet, Presence};
 use crate::{Error, Result};
 use ruthere_wire::v1::WireWatchRequest;
@@ -27,6 +27,7 @@ const RESPONSE_MAX: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
     Report(Event),
+    Observe(LockObservation),
     Roster(Option<Workspace>),
     Status,
     Watch(WireWatchRequest<Presence>),
@@ -35,7 +36,8 @@ pub(crate) enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Response {
     Received(Receipt),
-    Roster(Vec<Row>),
+    Observed(ObserveReceipt),
+    Roster(RosterSnapshot),
     Status(Status),
     Failed(Error),
     Update(Option<Packet>),
