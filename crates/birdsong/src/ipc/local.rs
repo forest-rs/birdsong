@@ -152,10 +152,6 @@ impl Remote {
         }
         match protocol::decode(&line)? {
             Response::Update(batch) => Ok(batch),
-            Response::Failed(e) if e.code == Code::InvalidInput => Err(Error::new(
-                Code::ProtocolMismatch,
-                "Collector does not support subscriptions. Update and restart birdsong serve.",
-            )),
             Response::Failed(e) => Err(e),
             _ => Err(Error::invalid("Expected a subscription update")),
         }
@@ -230,7 +226,7 @@ fn respond(stream: &mut UnixStream, tx: &SyncSender<Work>) -> Result<()> {
         }
         Err(err) => Response::Failed(err),
     };
-    send(stream, &protocol::frame(response))
+    send(stream, &protocol::reply(&response))
 }
 
 pub(super) fn dispatch(

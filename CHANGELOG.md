@@ -26,9 +26,10 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 - Build release archives with LAN support, including an x86-64 Windows client.
   Network listening and discovery remain opt-in.
-- Replicate watches with `ruthere_wire` on both transports. Restart the
-  collector when upgrading. Repeated reports advance the sequence while
-  unchanged attention and conflict alerts stay quiet.
+- Replicate watches with `ruthere_wire` on both transports. Upgrade clients
+  together and restart the collector for the new `birdsong_version` field.
+  Repeated reports advance the sequence while unchanged attention and
+  conflict alerts stay quiet.
 - Keep permission requests visible for an hour by default. Configure the
   window with `serve --approval-secs`. Ordinary activity and edits keep
   their existing timeouts.

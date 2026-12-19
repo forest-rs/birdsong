@@ -22,10 +22,12 @@ Processes that can read the key can reproduce handles for guessed inputs.
 ## Upgrading
 
 Stop the old collector, replace the CLI and start `birdsong serve` again.
-The in-memory roster repopulates as agents report. Upgrade both sides for `watch` and `subscribe`. This
-branch uses the same `ruthere_wire` v1 watch protocol over Unix sockets and
-WebTransport. The public CLI still emits Birdsong v1 JSON. A mixed installation
-can return `protocol_mismatch` for live commands. Keep `identity.key` in your collector directory.
+Upgrade all clients, including LAN peers. The in-memory roster repopulates
+as agents report. Over Unix sockets and WebTransport the `ruthere_wire` v1
+envelope carries a payload with `birdsong_version: 1` and `message`. A peer
+missing this field gets `protocol_mismatch` before a report can change the
+roster. Public CLI JSON and the `report` input stay at v1. Keep `identity.key`
+in your collector directory.
 If you used a build from before keyed IDs, handles change once.
 
 The Codex plugin has its own version. If `birdsong doctor` flags Codex

@@ -863,14 +863,14 @@ fn streaming_connections_leave_workers_available_and_stop_on_disconnect() {
         writeln!(
             socket,
             "{}",
-            json!({"version":1,"payload":{"Watch":{"Subscribe":{"scope":"All","generation":1}}}})
+            json!({"version":1,"payload":{"birdsong_version":1,"message":{"Watch":{"Subscribe":{"scope":"All","generation":1}}}}})
         )
         .unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
-        let baseline = &response["payload"]["Update"]["event"]["Baseline"];
+        let baseline = &response["payload"]["message"]["Update"]["event"]["Baseline"];
         assert_eq!(baseline["generation"], 1);
         assert_eq!(baseline["snapshots"], json!([]));
         streams.push(reader);
@@ -919,6 +919,28 @@ fn expiration_reaches_an_idle_subscriber_without_an_rpc() {
         observed["events"][0]["session"]
     );
     assert_eq!(expired["events"][0]["state"], Value::Null);
+}
+
+#[test]
+fn untagged_reports_get_an_upgrade_error_before_dispatch() {
+    let mut f = Fixture::new();
+    f.start();
+    let mut socket = UnixStream::connect(f.root.join("home/collector.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let legacy = json!({"version":1,"payload":{"Report":{
+        "session":{"host":"codex","id":"0123456789abcdef"},
+        "workspace":{"name":"demo","id":"0123456789abcdef"},
+        "phase":"working","files_enabled":false,"edits":[]
+    }}});
+    writeln!(socket, "{legacy}").unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["version"], 1);
+    assert_eq!(reply["payload"]["Failed"]["code"], "protocol_mismatch");
+    assert_eq!(f.query(&["status"])["sequence"], 0);
 }
 
 #[test]

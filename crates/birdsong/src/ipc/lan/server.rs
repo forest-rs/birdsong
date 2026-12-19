@@ -116,7 +116,11 @@ async fn serve(incoming: IncomingSession, tx: SyncSender<Work>, token: blake3::H
             match update {
                 Ok(batch) => timeout(
                     FRAME,
-                    write_frame(&mut send, Response::Update(batch), RESPONSE_MAX),
+                    write_frame(
+                        &mut send,
+                        protocol::frame(Response::Update(batch)),
+                        RESPONSE_MAX,
+                    ),
                 )
                 .await
                 .map_err(super::timed_out)??,
@@ -125,7 +129,7 @@ async fn serve(incoming: IncomingSession, tx: SyncSender<Work>, token: blake3::H
         },
     };
     timeout(FRAME, async {
-        write_frame(&mut send, last, RESPONSE_MAX).await?;
+        write_frame(&mut send, protocol::reply(&last), RESPONSE_MAX).await?;
         send.finish().await.map_err(disconnected)
     })
     .await
