@@ -38,8 +38,8 @@ missing CLI, timeout or offline collector never blocks work.
 
 Use a stable host name such as `opencode`, `pi` or `my-team.agent`.
 Names match `[a-z][a-z0-9._-]{0,63}` in full. They appear verbatim in
-`session.host` in JSON. Host names are self-reported. The names `codex`
-and `claude` share identity with the corresponding built-in hooks.
+`session.host` in JSON. Host names are self-reported. The names `codex`,
+`claude` and `antigravity` share identity with the corresponding built-in hooks.
 
 ```json
 {

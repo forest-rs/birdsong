@@ -74,6 +74,7 @@ impl Palette {
             match host {
                 Host::Codex => AnsiColor::Cyan,
                 Host::Claude => AnsiColor::Magenta,
+                Host::Antigravity => AnsiColor::Blue,
             }
             .on_default()
             .bold(),

@@ -28,6 +28,7 @@ pub(crate) const MAX_FILES: usize = 32;
 pub(crate) enum Host {
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl Host {
@@ -35,6 +36,7 @@ impl Host {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -97,6 +99,7 @@ impl Session {
         let name = match &host {
             Harness::Builtin(Host::Codex) => "codex",
             Harness::Builtin(Host::Claude) => "claude",
+            Harness::Builtin(Host::Antigravity) => "antigravity",
             Harness::External(name) => name,
         };
         let actor = [name.as_bytes(), id.as_bytes()];
@@ -306,6 +309,155 @@ fn read_input(reader: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityToolCall {
+    name: Option<String>,
+    args: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityInput {
+    conversation_id: String,
+    root_conversation_id: Option<String>,
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    workspace_paths: Vec<PathBuf>,
+    hook_event_name: String,
+    tool_call: Option<AntigravityToolCall>,
+    error: Option<String>,
+    termination_reason: Option<String>,
+}
+
+fn antigravity_edit_paths(
+    tool_call: Option<&AntigravityToolCall>,
+    cwd: &Path,
+    root: &Path,
+) -> Vec<String> {
+    let Some(call) = tool_call else {
+        return Vec::new();
+    };
+    let Some(args) = call.args.as_ref() else {
+        return Vec::new();
+    };
+    let mut files = BTreeSet::new();
+    let mut add = |path: &str| {
+        if files.len() < MAX_FILES
+            && let Some(file) = relative_file(cwd, root, path)
+        {
+            files.insert(file);
+        }
+    };
+    match call.name.as_deref() {
+        Some("edit_file" | "write_file") => {
+            if let Some(path) = args
+                .get("Path")
+                .or_else(|| args.get("path"))
+                .and_then(|s| s.as_str())
+            {
+                add(path);
+            }
+        }
+        Some("replace_file_content" | "multi_replace_file_content" | "write_to_file") => {
+            if let Some(path) = args
+                .get("TargetFile")
+                .or_else(|| args.get("Path"))
+                .or_else(|| args.get("target_file"))
+                .or_else(|| args.get("path"))
+                .and_then(|s| s.as_str())
+            {
+                add(path);
+            }
+        }
+        _ => {}
+    }
+    files.into_iter().collect()
+}
+
+fn normalize_antigravity(identity: &Identity, bytes: &[u8], share_files: bool) -> Result<Event> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Error::invalid(
+            "Expected an Antigravity hook object with conversationId, cwd and hookEventName",
+        ));
+    }
+    let input: AntigravityInput = serde_json::from_slice(bytes).map_err(|_| {
+        Error::invalid(
+            "Expected an Antigravity hook object with conversationId, cwd and hookEventName",
+        )
+    })?;
+    let cwd = input
+        .cwd
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| input.workspace_paths.into_iter().next())
+        .ok_or_else(|| Error::invalid("Expected a nonempty conversationId and absolute cwd"))?;
+    if input.conversation_id.trim().is_empty() || !cwd.is_absolute() {
+        return Err(Error::invalid(
+            "Expected a nonempty conversationId and absolute cwd",
+        ));
+    }
+    let event = input.hook_event_name.as_str();
+    let failed_tool = input
+        .error
+        .as_deref()
+        .is_some_and(|message| !message.trim().is_empty());
+    let phase = match event {
+        "SessionStart" => Phase::Ready,
+        "PreInvocation" | "PostInvocation" => Phase::Working,
+        "PreToolUse" => match input.tool_call.as_ref().and_then(|c| c.name.as_deref()) {
+            Some(
+                "edit_file"
+                | "write_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "write_to_file",
+            ) => Phase::Editing,
+            Some(
+                "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "grep_search"
+                | "find_by_name" | "list_dir",
+            ) => Phase::Reading,
+            _ => Phase::RunningTool,
+        },
+        "PostToolUse" if failed_tool => Phase::Failed,
+        "PostToolUse" => Phase::Working,
+        "Stop" => match input.termination_reason.as_deref() {
+            Some("USER_CANCELED") => Phase::Interrupted,
+            Some(
+                "ERROR"
+                | "MAX_INVOCATIONS"
+                | "MAX_FORCED_INVOCATIONS"
+                | "MAX_TOKEN_BUDGET_EXCEEDED",
+            ) => Phase::Failed,
+            _ => Phase::Idle,
+        },
+        _ => return Err(Error::invalid("Unsupported hook event")),
+    };
+    let (workspace, root) = workspace(identity, &cwd)?;
+    let edits = if share_files && event == "PostToolUse" && !failed_tool {
+        antigravity_edit_paths(input.tool_call.as_ref(), &cwd, &root)
+    } else {
+        Vec::new()
+    };
+    let root = input
+        .root_conversation_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(&input.conversation_id);
+    let session = Session::new(
+        identity,
+        Harness::Builtin(Host::Antigravity),
+        root,
+        (root != input.conversation_id).then_some(input.conversation_id.as_str()),
+    );
+    Ok(Event {
+        session,
+        workspace,
+        phase,
+        files_enabled: share_files,
+        edits,
+    })
+}
+
 pub(crate) fn normalize(
     identity: &Identity,
     host: Host,
@@ -313,6 +465,9 @@ pub(crate) fn normalize(
     share_files: bool,
 ) -> Result<Event> {
     let bytes = read_input(reader)?;
+    if host == Host::Antigravity {
+        return normalize_antigravity(identity, &bytes, share_files);
+    }
     let input: Input = serde_json::from_slice(&bytes).map_err(|_| {
         Error::invalid("Expected a host hook object with session_id, cwd and hook_event_name")
     })?;

@@ -35,14 +35,18 @@ session. The 0.1.1 plugin explicitly registers the hooks.
 
 ## Plugin management
 
-Birdsong asks the native CLIs to install `birdsong@birdsong-local`. It
-reuses a registered marketplace. Use `--source /path/to/birdsong` to select
-an extracted release or checkout. A different registered source produces an
-error so you can review it in the host. Repeating installation preserves
-disabled plugins. Use the host's plugin manager for updates.
+Birdsong asks the native CLIs to install `birdsong@birdsong-local` for Codex
+and Claude Code, and copies the native bundle into
+`~/.gemini/config/plugins/birdsong` for Antigravity (without editing
+`config.json`). It reuses a registered marketplace. Use
+`--source /path/to/birdsong` to select an extracted release or checkout. A
+different registered source produces an error so you can review it in the host.
+Repeating installation preserves disabled plugins. Use the host's plugin manager
+or Customizations page to enable or disable plugins. Antigravity subagents share the
+parent session handle when the host supplies a root conversation ID.
 
 `doctor` checks this terminal's PATH, collector connectivity and user plugins.
-It expects at least one enabled plugin. A missing second host is fine.
+It expects at least one enabled plugin. Other hosts can be absent.
 It flags the old Codex manifest with `plugin_update_required`. When the
 roster is available, `doctor --json` includes `recent_sessions` per host.
 These counts cover every workspace and are sampled separately from status.
@@ -50,7 +54,8 @@ Zero can simply mean a quiet agent. To check a specific session, review
 `/hooks`, trigger a turn, then run `birdsong who --repo .` in that checkout.
 
 Remove a user plugin with `birdsong uninstall codex`, `birdsong uninstall
-claude` or `birdsong uninstall --all`. Marketplace registrations and Claude
+claude`, `birdsong uninstall antigravity` or `birdsong uninstall --all`.
+Marketplace registrations, Antigravity `config.json` preferences and Claude
 project installations stay in place. With `--all`, both operations skip
 missing hosts and fail if none are found or any available host fails.
 Successful changes on other hosts are kept.
@@ -162,7 +167,8 @@ on stderr with `ok: false`, `error.code` and `error.message`. Codes include
 If you see `protocol_mismatch`, update clients and restart the collector.
 Run `birdsong status --json` from the agent environment to diagnose PATH,
 socket or sandbox access. To check a hook directly, pipe one host event to
-`birdsong hook codex --json` or `birdsong hook claude --json`.
+`birdsong hook codex --json`, `birdsong hook claude --json` or
+`birdsong hook antigravity --json`.
 
 ## What the signals mean
 
@@ -199,11 +205,12 @@ prompts, transcripts, raw session IDs, patch bodies, shell commands and tool
 output. Other processes running as your user can query and report signals.
 The local collector provides no authentication or durable history.
 
-Edits come from `report` or from Claude file tools and Codex patch headers
-on `PostToolUse`. Each event accepts up to 4 MiB of input and reports at most
-32 distinct paths of up to 512 bytes each. The collector holds up to 4,096
-live session and file entries combined. It rejects an over-capacity update
-before changing the visible roster.
+Edits come from `report`, from Claude file tools, from Antigravity file tools
+(`edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`,
+`write_to_file`) and from Codex patch headers on `PostToolUse`. Each event
+accepts up to 4 MiB of input and reports at most 32 distinct paths of up to 512
+bytes each. The collector holds up to 4,096 live session and file entries
+combined. It rejects an over-capacity update before changing the visible roster.
 
 One collector owns the roster. Up to 16 workers handle requests. After
 registration, each remote subscription has its own writer. Up to 32 live

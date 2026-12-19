@@ -60,7 +60,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Install Birdsong via the host's plugin marketplace.
+    /// Install Birdsong for one or more coding agents.
     Install {
         #[command(flatten)]
         targets: plugins::Targets,

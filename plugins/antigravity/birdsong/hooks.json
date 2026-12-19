@@ -1,0 +1,49 @@
+{
+  "birdsong": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "birdsong hook antigravity >/dev/null 2>&1 || true; printf '{}\\n'",
+        "timeout": 2
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "birdsong hook antigravity >/dev/null 2>&1 || true; printf '{}\\n'",
+        "timeout": 2
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "birdsong hook antigravity >/dev/null 2>&1 || true; printf '{}\\n'",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "birdsong hook antigravity >/dev/null 2>&1 || true; printf '{}\\n'",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "birdsong hook antigravity >/dev/null 2>&1 || true; printf '{}\\n'",
+        "timeout": 2
+      }
+    ]
+  }
+}

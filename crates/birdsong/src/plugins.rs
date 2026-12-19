@@ -1,9 +1,10 @@
 // Copyright 2026 the birdsong Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Delegate plugin changes to host CLIs. Only the host can approve hooks.
+//! Manage host plugins. Only the host can approve hooks.
 
 use std::env;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,14 +26,15 @@ const MARKET: &str = "birdsong-local";
 const ID: &str = "birdsong@birdsong-local";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
-const HOSTS: [Host; 2] = [Host::Codex, Host::Claude];
+const HOSTS: [Host; 3] = [Host::Codex, Host::Claude, Host::Antigravity];
+mod antigravity;
 
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub(crate) struct Targets {
     /// Host to manage.
     host: Option<Host>,
-    /// Manage every supported host CLI found on PATH.
+    /// Manage all detected hosts.
     #[arg(long)]
     all: bool,
 }
@@ -108,6 +110,22 @@ impl Host {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Marketplace {
+    Codex,
+    Claude,
+}
+
+impl Marketplace {
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Codex => Host::Codex.executable(),
+            Self::Claude => Host::Claude.executable(),
         }
     }
 
@@ -205,7 +223,7 @@ impl Host {
                 "./plugins/claude/birdsong",
             ),
         };
-        let data = std::fs::read(root.join(manifest))
+        let data = fs::read(root.join(manifest))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let valid = data.is_some_and(|m| {
@@ -238,35 +256,7 @@ impl Host {
         Ok(())
     }
 
-    fn apply(self, operation: &Operation<'_>, output: Output) -> Result<Installation> {
-        let progress = |step: &str| {
-            if !output.json {
-                let style = output.palette(io::stderr()).host(self);
-                let _ = writeln!(io::stderr(), "{style}{}{style:#}  ·  {step}…", self.label());
-            }
-        };
-        progress("Checking Birdsong");
-        let state = self.state()?;
-        let installing = match operation {
-            Operation::Inspect => return Ok(state),
-            Operation::Install(source) => {
-                if state == Installation::Absent || source.is_some() {
-                    progress("Checking birdsong-local");
-                    self.ensure_market(*source, progress)?;
-                }
-                if state != Installation::Absent {
-                    return Ok(state);
-                }
-                true
-            }
-            Operation::Uninstall if state == Installation::Absent => return Ok(state),
-            Operation::Uninstall => false,
-        };
-        progress(if installing {
-            "Installing Birdsong"
-        } else {
-            "Removing Birdsong"
-        });
+    fn change(self, installing: bool) -> Result<()> {
         run(
             self.executable(),
             match (self, installing) {
@@ -285,8 +275,58 @@ impl Host {
             },
             CHANGE_TIMEOUT,
         )?;
+        Ok(())
+    }
+}
+
+impl Host {
+    fn apply(self, operation: &Operation<'_>, output: Output) -> Result<Installation> {
+        let progress = |step: &str| {
+            if !output.json {
+                let style = output.palette(io::stderr()).host(self);
+                let _ = writeln!(io::stderr(), "{style}{}{style:#}  ·  {step}…", self.label());
+            }
+        };
+        progress("Checking Birdsong");
+        let market = match self {
+            Self::Codex => Some(Marketplace::Codex),
+            Self::Claude => Some(Marketplace::Claude),
+            Self::Antigravity => None,
+        };
+        let inspect = || market.map_or_else(antigravity::state, Marketplace::state);
+        let state = inspect()?;
+        let installing = match operation {
+            Operation::Inspect => return Ok(state),
+            Operation::Install(source) => {
+                if let Some(market) = market
+                    && (state == Installation::Absent || source.is_some())
+                {
+                    progress("Checking birdsong-local");
+                    market.ensure_market(*source, progress)?;
+                }
+                if state != Installation::Absent {
+                    return Ok(state);
+                }
+                true
+            }
+            Operation::Uninstall if state == Installation::Absent => return Ok(state),
+            Operation::Uninstall => false,
+        };
+        progress(if installing {
+            "Installing Birdsong"
+        } else {
+            "Removing Birdsong"
+        });
+        match market {
+            Some(cli) => cli.change(installing)?,
+            None => match operation {
+                Operation::Install(source) => antigravity::install(*source)?,
+                Operation::Uninstall => antigravity::uninstall()?,
+                Operation::Inspect => return Ok(state),
+            },
+        }
         progress("Verifying plugin state");
-        let after = self.state()?;
+        let after = inspect()?;
         if (after == Installation::Absent) == installing {
             return Err(Error::new(
                 Code::VerificationFailed,
@@ -342,6 +382,7 @@ fn check(host: Host, operation: &Operation<'_>, output: Output) -> Check {
         Ok(Installation::Enabled) => (State::Enabled, match host {
             Host::Codex => "Installed and enabled. Review and trust Birdsong in /hooks in a new Codex session.".into(),
             Host::Claude => "Installed and enabled. Check /hooks in a new Claude Code session.".into(),
+            Host::Antigravity => "Installed and enabled. Review the plugin in Antigravity Customizations.".into(),
         }),
         Ok(Installation::Disabled) => (State::Disabled, "Installed but disabled. Enable Birdsong in the host if desired.".into()),
         Ok(Installation::Absent) if matches!(operation, Operation::Uninstall) => (State::Absent, "User plugin absent.".into()),
@@ -377,7 +418,7 @@ pub(crate) fn inspect(client: Option<&ipc::Client>, output: Output) -> Result<()
 fn on_path() -> bool {
     let (Some(path), Ok(exe)) = (
         env::var_os("PATH"),
-        env::current_exe().and_then(std::fs::canonicalize),
+        env::current_exe().and_then(fs::canonicalize),
     ) else {
         return false;
     };
@@ -482,7 +523,7 @@ fn render(title: &str, checks: &[Check], doctor: Option<&Doctor>, palette: Palet
         c.state == State::Enabled
             && (c.recent_sessions.unwrap_or_default() == 0 || c.error_code.is_some())
     }) {
-        lines.push(format!("\nReview {bold}/hooks{bold:#} in a new session. After a turn, run {bold}birdsong who --repo .{bold:#}"));
+        lines.push(format!("\nReview {bold}/hooks{bold:#} or Antigravity Customizations in a new session. After a turn, run {bold}birdsong who --repo .{bold:#}"));
     } else if doctor.is_some() && !checks.iter().any(|c| c.state == State::Enabled) {
         lines.push(format!("\n{bad}No enabled user plugin found.{bad:#}"));
     }

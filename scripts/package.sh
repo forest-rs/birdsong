@@ -37,8 +37,11 @@ tar -xzf "$archive" -C "$stage/test"
     cd "$stage/test/$name"
     for file in .agents/plugins/marketplace.json .claude-plugin/marketplace.json \
         plugins/codex/birdsong/plugin.json plugins/claude/birdsong/.claude-plugin/plugin.json \
+        plugins/antigravity/birdsong/plugin.json \
         plugins/codex/birdsong/hooks/hooks.json plugins/claude/birdsong/hooks/hooks.json \
+        plugins/antigravity/birdsong/hooks.json \
         plugins/codex/birdsong/skills/roster/SKILL.md plugins/claude/birdsong/skills/roster/SKILL.md \
+        plugins/antigravity/birdsong/skills/roster/SKILL.md \
         README.md CHANGELOG.md docs/cli.md docs/report.md LICENSE-APACHE LICENSE-MIT
     do
         test -s "$file"

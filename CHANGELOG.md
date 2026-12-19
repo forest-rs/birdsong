@@ -14,6 +14,8 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
 
 ### Added
 
+- Install the Antigravity plugin to report sessions, tool activity and failures.
+  Subagents share the parent session handle when available.
 - Connect paired machines with WebTransport and optional mDNS discovery.
   Windows can run the network client. Unix sockets remain the default.
 

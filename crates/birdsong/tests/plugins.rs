@@ -77,6 +77,10 @@ impl Hosts {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    fn antigravity(&self) {
+        fs::create_dir_all(self.0.join(".gemini/config")).unwrap();
+    }
+
     fn run(&self, args: &[&str], exit: i32) -> Value {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -84,6 +88,7 @@ impl Hosts {
             .unwrap();
         let mut cmd = Command::new(CLI);
         cmd.current_dir(&self.0)
+            .env("HOME", &self.0)
             .env("BIRDSONG_HOME", self.0.join("collector"))
             .env("PATH", &self.0)
             .env("SOURCE", &source)
@@ -112,6 +117,7 @@ fn marketplace_roundtrip_is_idempotent_and_preserves_disabled_and_project_plugin
     let hosts = Hosts::new();
     hosts.host("codex", HOST);
     hosts.host("claude", HOST);
+    hosts.antigravity();
     let before = hosts.run(&["plugins", "list"], 0);
     for row in before["data"]["plugins"].as_array().unwrap() {
         assert_eq!(row["state"], "absent");
@@ -119,12 +125,20 @@ fn marketplace_roundtrip_is_idempotent_and_preserves_disabled_and_project_plugin
     let installed = hosts.run(&["install", "--all", "--source"], 0);
     assert_eq!(installed["data"]["plugins"][0]["state"], "enabled");
     assert_eq!(installed["data"]["plugins"][1]["state"], "enabled");
+    assert_eq!(installed["data"]["plugins"][2]["state"], "enabled");
     fs::write(hosts.0.join("disabled"), "").unwrap();
+    fs::write(
+        hosts.0.join(".gemini/config/config.json"),
+        r#"{"plugins":{"birdsong":{"enabled":false}}}"#,
+    )
+    .unwrap();
     let repeat = hosts.run(&["install", "--all"], 0);
     assert_eq!(repeat["data"]["plugins"][1]["state"], "disabled");
+    assert_eq!(repeat["data"]["plugins"][2]["state"], "disabled");
     let removed = hosts.run(&["uninstall", "--all"], 0);
     assert_eq!(removed["data"]["plugins"][0]["state"], "absent");
     assert_eq!(removed["data"]["plugins"][1]["state"], "absent");
+    assert_eq!(removed["data"]["plugins"][2]["state"], "absent");
     hosts.run(&["uninstall", "--all"], 0);
     let calls = fs::read_to_string(hosts.0.join("calls")).unwrap();
     for action in [
@@ -201,12 +215,14 @@ IFS= read -r first < progress
         ),
     );
     hosts.host("claude", HOST);
+    hosts.antigravity();
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .unwrap();
     let output = Command::new(CLI)
         .current_dir(&hosts.0)
+        .env("HOME", &hosts.0)
         .env("PATH", &hosts.0)
         .env("SOURCE", &source)
         .args(["install", "--all", "--source"])
@@ -230,8 +246,18 @@ IFS= read -r first < progress
             );
         }
     }
+    for step in [
+        "Checking Birdsong",
+        "Installing Birdsong",
+        "Verifying plugin state",
+    ] {
+        assert!(
+            progress.contains(&format!("Antigravity  ·  {step}")),
+            "{progress}"
+        );
+    }
     let summary = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(summary.matches("Installed and enabled").count(), 2);
+    assert_eq!(summary.matches("Installed and enabled").count(), 3);
 }
 
 #[test]
@@ -252,6 +278,7 @@ echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"versio
     for mode in ["always", "never"] {
         let output = Command::new(CLI)
             .current_dir(&hosts.0)
+            .env("HOME", &hosts.0)
             .env("PATH", &hosts.0)
             .env("BIRDSONG_HOME", hosts.0.join("collector"))
             .args(["doctor", "--color", mode])
@@ -264,4 +291,24 @@ echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"versio
         assert!(stderr.contains("Unreachable") && stderr.contains("Update needed"));
         assert!(stderr.contains("codex plugin add birdsong@birdsong-local"));
     }
+}
+
+#[test]
+fn antigravity_preserves_unmanaged_files_and_refuses_linked_directories() {
+    let hosts = Hosts::new();
+    hosts.antigravity();
+    let plugins = hosts.0.join(".gemini/config/plugins");
+    let dest = plugins.join("birdsong");
+    hosts.run(&["install", "antigravity", "--source"], 0);
+    fs::write(dest.join("notes"), "keep").unwrap();
+    hosts.run(&["uninstall", "antigravity"], 0);
+    assert_eq!(fs::read(dest.join("notes")).unwrap(), b"keep");
+    assert!(!dest.join("plugin.json").exists());
+    hosts.run(&["install", "antigravity", "--source"], 1);
+    let saved = hosts.0.join("saved");
+    fs::rename(&plugins, &saved).unwrap();
+    symlink(&saved, &plugins).unwrap();
+    hosts.run(&["install", "antigravity", "--source"], 1);
+    hosts.run(&["uninstall", "antigravity"], 1);
+    assert_eq!(fs::read(saved.join("birdsong/notes")).unwrap(), b"keep");
 }

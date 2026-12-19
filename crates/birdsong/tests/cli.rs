@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 const CLI: &str = env!("CARGO_BIN_EXE_birdsong");
 const CODEX: &str = include_str!("../../../plugins/codex/birdsong/hooks/hooks.json");
 const CLAUDE: &str = include_str!("../../../plugins/claude/birdsong/hooks/hooks.json");
+const ANTIGRAVITY: &str = include_str!("../../../plugins/antigravity/birdsong/hooks.json");
 
 struct Fixture {
     root: PathBuf,
@@ -115,6 +116,45 @@ impl Fixture {
         input["session_id"] = json!("same-id");
         input["cwd"] = json!(self.root);
         input["hook_event_name"] = json!(kind);
+        let mut proc = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(hook["command"].as_str().unwrap())
+            .env("PATH", Path::new(CLI).parent().unwrap())
+            .env("BIRDSONG_HOME", self.root.join("home"))
+            .env_remove("BIRDSONG_REMOTE")
+            .env_remove("BIRDSONG_REMOTE")
+            .env("BIRDSONG_FILES", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        proc.stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = proc.wait_with_output().unwrap();
+        assert!(output.status.success(), "host must keep working");
+        assert_eq!(output.stdout, b"{}\n", "hooks must return neutral JSON");
+        assert!(
+            output.stderr.is_empty(),
+            "no diagnostics should reach the agent"
+        );
+    }
+    fn antigravity_hook(&self, kind: &str, mut input: Value) {
+        let plugin: Value = serde_json::from_str(ANTIGRAVITY).unwrap();
+        let event = &plugin["birdsong"][kind][0];
+        let hook = if matches!(kind, "PreToolUse" | "PostToolUse") {
+            assert!(event["matcher"].is_string(), "expected tool matcher");
+            &event["hooks"][0]
+        } else {
+            event
+        };
+        assert_eq!(hook["type"], "command", "expected shell hook");
+        input["conversationId"] = json!("same-id");
+        input["cwd"] = json!(self.root);
+        input["hookEventName"] = json!(kind);
         let mut proc = Command::new("/bin/sh")
             .arg("-c")
             .arg(hook["command"].as_str().unwrap())
@@ -606,6 +646,7 @@ echo '{"installed":[{"pluginId":"birdsong@birdsong-local","enabled":true,"versio
     let render = |args: &[&str]| {
         let output = f
             .command()
+            .env("HOME", &f.root)
             .env("PATH", &f.root)
             .args(args)
             .output()
@@ -648,6 +689,7 @@ fn host_packages_agree_on_skills_and_shared_hook_behavior() {
     };
     let skill = "skills/roster/SKILL.md";
     assert_eq!(read("codex", skill), read("claude", skill));
+    assert_eq!(read("codex", skill), read("antigravity", skill));
     let hooks = |host: &str, extras: &[&str]| {
         let normalized = read(host, "hooks/hooks.json")
             .replace(&format!("birdsong hook {host} "), "birdsong hook HOST ");
@@ -666,10 +708,27 @@ fn host_packages_agree_on_skills_and_shared_hook_behavior() {
         )
     );
 
+    // Antigravity requires root-level hooks.json with flat lifecycle hooks and
+    // matcher-grouped tool hooks.
+    let agy_hooks: Value = serde_json::from_str(&read("antigravity", "hooks.json")).unwrap();
+    let agy_spec = agy_hooks["birdsong"].as_object().unwrap();
+    for flat in ["SessionStart", "PreInvocation", "Stop"] {
+        let cmd = agy_spec[flat][0]["command"].as_str().unwrap();
+        assert!(cmd.starts_with("birdsong hook antigravity "));
+    }
+    for grouped in ["PreToolUse", "PostToolUse"] {
+        assert_eq!(agy_spec[grouped][0]["matcher"], "*");
+        let cmd = agy_spec[grouped][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.starts_with("birdsong hook antigravity "));
+    }
+
     // Hosts cache updates independently. A hook-only fix can bump one patch.
     for (host, path) in [
         ("codex", "plugin.json"),
         ("claude", ".claude-plugin/plugin.json"),
+        ("antigravity", "plugin.json"),
     ] {
         let manifest: Value = serde_json::from_str(&read(host, path)).unwrap();
         let (line, patch) = manifest["version"]
@@ -1094,4 +1153,114 @@ mod lan {
         let error: Value = serde_json::from_slice(&result.stderr).unwrap();
         assert_eq!(error["error"]["code"], "verification_failed", "{error}");
     }
+}
+
+#[test]
+fn antigravity_plugin_lifecycle_and_hooks_work_end_to_end() {
+    let mut f = Fixture::new();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = f.root.join("user-home");
+    fs::create_dir(&home).unwrap();
+    symlink(CLI, f.root.join("birdsong")).unwrap();
+
+    // Hook returns neutral JSON even before the collector is running.
+    f.antigravity_hook("SessionStart", json!({}));
+
+    let run_cli = |f: &Fixture, args: &[&str], ok: bool| -> Value {
+        let output = f
+            .command()
+            .env("HOME", &home)
+            .env("PATH", &f.root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok, "{output:?}");
+        let bytes = if ok { output.stdout } else { output.stderr };
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    // Without ~/.gemini/config, Antigravity reports host_missing.
+    let listed = run_cli(&f, &["plugins", "list"], true);
+    assert_eq!(listed["data"]["plugins"][2]["host"], "antigravity");
+    assert_eq!(listed["data"]["plugins"][2]["state"], "host_missing");
+
+    // Create ~/.gemini/config and install the bundle from the checkout.
+    let agy_config = home.join(".gemini/config");
+    fs::create_dir_all(&agy_config).unwrap();
+    let installed = run_cli(
+        &f,
+        &["install", "antigravity", "--source", repo.to_str().unwrap()],
+        true,
+    );
+    assert_eq!(installed["data"]["plugins"][0]["state"], "enabled");
+    let dest = agy_config.join("plugins/birdsong");
+    assert!(dest.join("plugin.json").is_file());
+    assert!(dest.join("hooks.json").is_file());
+    assert!(dest.join("skills/roster/SKILL.md").is_file());
+    assert!(!agy_config.join("config.json").exists());
+
+    // Start the collector and exercise real Antigravity hooks + doctor.
+    f.start();
+    f.antigravity_hook(
+        "PostToolUse",
+        json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": f.root.join("src/lib.rs") }
+            }
+        }),
+    );
+    f.hook(
+        CLAUDE,
+        "PostToolUse",
+        json!({"tool_name":"Edit","tool_input":{"file_path":f.root.join("src/lib.rs")}}),
+    );
+    let conflicts = f.query(&["conflicts", "--repo", "."]);
+    assert_eq!(conflicts["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(conflicts["conflicts"][0]["file"], "src/lib.rs");
+
+    let doc = run_cli(&f, &["doctor"], true);
+    assert_eq!(doc["data"]["plugins"][2]["state"], "enabled");
+    assert_eq!(doc["data"]["plugins"][2]["recent_sessions"], 1);
+
+    // Failed tool call appears in attention; normal Stop clears it.
+    f.antigravity_hook(
+        "PostToolUse",
+        json!({
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "cargo test" } },
+            "error": "exit status 1"
+        }),
+    );
+    assert_eq!(
+        f.query(&["attention"])["sessions"][0]["session"]["host"],
+        "antigravity"
+    );
+    f.antigravity_hook("Stop", json!({"terminationReason": "NO_TOOL_CALL"}));
+    assert_eq!(f.query(&["attention"])["sessions"], json!([]));
+
+    // Respect user disabled preference in config.json without modifying it.
+    let config_bytes = br#"{"plugins":{"birdsong":{"enabled":false}}}"#;
+    fs::write(agy_config.join("config.json"), config_bytes).unwrap();
+    let disabled = run_cli(&f, &["plugins", "list"], true);
+    assert_eq!(disabled["data"]["plugins"][2]["state"], "disabled");
+    let reinstalled = run_cli(
+        &f,
+        &["install", "antigravity", "--source", repo.to_str().unwrap()],
+        true,
+    );
+    assert_eq!(reinstalled["data"]["plugins"][0]["state"], "disabled");
+    assert_eq!(
+        fs::read(agy_config.join("config.json")).unwrap(),
+        config_bytes
+    );
+
+    // Uninstall removes only the plugin directory and preserves config.json.
+    let removed = run_cli(&f, &["uninstall", "antigravity"], true);
+    assert_eq!(removed["data"]["plugins"][0]["state"], "absent");
+    assert!(!dest.exists());
+    assert_eq!(
+        fs::read(agy_config.join("config.json")).unwrap(),
+        config_bytes
+    );
 }

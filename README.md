@@ -1,7 +1,7 @@
 # Birdsong
 
 See what coding agents have been doing in a local checkout. Birdsong collects
-activity from Codex, Claude Code and [other coding harnesses](docs/report.md),
+activity from Codex, Claude Code, Antigravity and [other coding harnesses](docs/report.md),
 shows a live terminal roster and lets agents query the same observations as JSON.
 
 ```text
@@ -24,7 +24,7 @@ below cover the local release.
 ### With Cargo
 
 With Rust 1.89 or newer, run `cargo install birdsong --locked`. Cargo
-installs the CLI. For Codex and Claude Code, extract the
+installs the CLI. For the released Codex and Claude Code plugins, extract the
 [plugin source archive](https://github.com/forest-rs/birdsong/archive/refs/tags/v0.1.0.tar.gz)
 to a permanent location and use that directory for `--source` below.
 
@@ -44,7 +44,7 @@ ln -s "$root/bin/birdsong" "$HOME/.local/bin/birdsong"
 ```
 
 Put `~/.local/bin` on PATH for your shell and agents. Keep the extracted
-directory in place. It contains the binary and both plugin packages.
+directory in place. It contains the binary and the host plugin packages.
 
 ## Try it
 
@@ -58,8 +58,9 @@ If a collector is already running, use `birdsong watch` to attach to it.
 
 ## Connect agents
 
-Use the extracted directory as the local marketplace. Pass its path to
-`--source`. To install just one plugin, replace `--all` with `codex` or `claude`.
+Use the extracted directory as the local source. Pass its path to
+`--source`. To install just one plugin, replace `--all` with `codex`, `claude`
+or `antigravity`.
 
 ```sh
 birdsong install --all --source "$HOME/.local/share/birdsong"
@@ -70,13 +71,15 @@ birdsong doctor
 Start a new session. In [Codex](https://learn.chatgpt.com/docs/hooks),
 review and trust the Birdsong hooks in `/hooks`. In
 [Claude Code](https://code.claude.com/docs/en/hooks), check `/hooks`.
+In Antigravity, the installed plugin in `~/.gemini/config/plugins/birdsong`
+can be reviewed in Customizations. Antigravity support currently requires a build and plugin source from this checkout.
 Make sure `birdsong` is on the PATH inherited by each agent.
 
 **Filenames are opt-in.** Set `BIRDSONG_FILES=1` in the environment that
 starts an agent to include checkout-relative paths for supported edits.
 Shell commands are never parsed to infer edits.
 
-Both packages include a `roster` skill. Hooks report observations automatically
+All plugin packages include a `roster` skill. Hooks report observations automatically
 and return a neutral result even if the CLI or collector is absent. A plugin can
 report activity in any workspace where the host enables it. Disable the plugin
 in the host to stop reporting.
@@ -139,9 +142,10 @@ marketplace. Keep that checkout available while it is registered.
 - [Rust workspace](https://github.com/forest-rs/birdsong/tree/main/crates/birdsong) contains one CLI binary. `event` adapts host
   JSON, `collector` owns state, `ipc` handles both transports and `view`
   produces terminal and machine-readable results. The `plugins` module
-  delegates installation and inspection to the two host CLIs.
-- [Codex](plugins/codex/birdsong) and [Claude Code](plugins/claude/birdsong)
-  packages carry host-specific manifests, hooks and the roster skill.
+  uses the Codex and Claude CLIs and manages the Antigravity bundle directly.
+- [Codex](plugins/codex/birdsong), [Claude Code](plugins/claude/birdsong)
+  and [Antigravity](plugins/antigravity/birdsong) packages carry host-specific
+  manifests, hooks and the roster skill.
 - [Changelog](CHANGELOG.md) tracks user-facing changes.
   [Contributing](CONTRIBUTING.md) lists the local checks.
 

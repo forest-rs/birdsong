@@ -506,3 +506,188 @@ fn wire_mirror_applies_a_checkout_move_atomically_and_rejects_gaps() {
     let err = mirror.apply(stream.packet().unwrap().unwrap()).unwrap_err();
     assert_eq!(err.code, Code::StreamClosed);
 }
+
+#[test]
+fn antigravity_hooks_preserve_privacy_phases_and_identity() {
+    let cwd = env!("CARGO_MANIFEST_DIR");
+    let raw = json!({
+        "conversationId": "private-conv-42",
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+        "transcriptPath": "/private/transcript.jsonl",
+        "artifactDirectoryPath": "/private/artifacts",
+        "lastUserInput": "private-prompt",
+        "hookEventName": "PostToolUse",
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "edit_file",
+            "args": {
+                "Path": format!("{cwd}/src/main.rs"),
+                "Replacement": "private-code"
+            }
+        }
+    });
+    for files in [false, true] {
+        let event = event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            raw.to_string().as_bytes(),
+            files,
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(!encoded.contains("private"));
+        assert!(!encoded.contains(cwd));
+        assert_eq!(event.phase, Phase::Working);
+        assert_eq!(event.edits.len(), usize::from(files));
+        if files {
+            assert!(event.edits[0].ends_with("src/main.rs"));
+        }
+    }
+
+    // Hook and `birdsong report antigravity` must produce identical handles.
+    let reported = event::report(
+        &Identity::TEST,
+        "antigravity".parse().unwrap(),
+        json!({
+            "version": 1,
+            "session_id": "private-conv-42",
+            "cwd": cwd,
+            "phase": "working"
+        })
+        .to_string()
+        .as_bytes(),
+        false,
+    )
+    .unwrap();
+    let hooked = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        raw.to_string().as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(hooked.session, reported.session);
+
+    let mut child = raw.clone();
+    child["rootConversationId"] = raw["conversationId"].clone();
+    child["conversationId"] = json!("child-conversation");
+    child["cwd"] = json!("");
+    let child = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        child.to_string().as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(child.session.id, reported.session.id);
+    assert!(child.session.agent.is_some());
+    assert_eq!(child.workspace, reported.workspace);
+
+    // Failed PostToolUse surfaces Phase::Failed and records no edits.
+    let mut failed = raw.clone();
+    failed["error"] = json!("exit status 1");
+    let failed_event = event::normalize(
+        &Identity::TEST,
+        Host::Antigravity,
+        failed.to_string().as_bytes(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(failed_event.phase, Phase::Failed);
+    assert!(failed_event.edits.is_empty());
+
+    // Shell commands never produce inferred edits.
+    let shell = json!({
+        "conversationId": "private-conv-42",
+        "cwd": cwd,
+        "hookEventName": "PostToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "sed -i '' s/a/b/ src/main.rs" }
+        }
+    });
+    assert!(
+        event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            shell.to_string().as_bytes(),
+            true,
+        )
+        .unwrap()
+        .edits
+        .is_empty()
+    );
+
+    // PreToolUse tool classification and SessionStart workspacePaths fallback.
+    let start = json!({
+        "conversationId": "private-conv-42",
+        "workspacePaths": [cwd],
+        "hookEventName": "SessionStart"
+    });
+    assert_eq!(
+        event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            start.to_string().as_bytes(),
+            false,
+        )
+        .unwrap()
+        .phase,
+        Phase::Ready
+    );
+    for (tool, expected) in [
+        ("edit_file", Phase::Editing),
+        ("read_file", Phase::Reading),
+        ("run_command", Phase::RunningTool),
+    ] {
+        let pre = json!({
+            "conversationId": "private-conv-42",
+            "cwd": cwd,
+            "hookEventName": "PreToolUse",
+            "toolCall": { "name": tool, "args": { "Path": "src/main.rs" } }
+        });
+        let ev = event::normalize(
+            &Identity::TEST,
+            Host::Antigravity,
+            pre.to_string().as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ev.phase, expected);
+        assert!(ev.edits.is_empty());
+    }
+
+    // Stop maps terminationReason accurately.
+    for (reason, expected) in [
+        ("NO_TOOL_CALL", Phase::Idle),
+        ("USER_CANCELED", Phase::Interrupted),
+        ("ERROR", Phase::Failed),
+        ("MAX_INVOCATIONS", Phase::Failed),
+    ] {
+        let stop = json!({
+            "conversationId": "private-conv-42",
+            "cwd": cwd,
+            "hookEventName": "Stop",
+            "terminationReason": reason
+        });
+        assert_eq!(
+            event::normalize(
+                &Identity::TEST,
+                Host::Antigravity,
+                stop.to_string().as_bytes(),
+                false,
+            )
+            .unwrap()
+            .phase,
+            expected
+        );
+    }
+
+    // Invalid payloads fail without repeating raw input text.
+    let bad = br#"{"hookEventName":"private-secret","conversationId":"s","cwd":"/"}"#;
+    let err =
+        event::normalize(&Identity::TEST, Host::Antigravity, bad.as_slice(), false).unwrap_err();
+    assert_eq!(err.code, Code::InvalidInput);
+    assert!(!err.message.contains("private-secret"));
+}
