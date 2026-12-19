@@ -3,6 +3,8 @@
 
 //! Network requests join the same bounded queue as local socket clients.
 
+mod certificate;
+
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
@@ -30,8 +32,7 @@ pub(in crate::ipc) fn start(
         .enable_all()
         .build()?;
     let _guard = runtime.enter();
-    let tls = wtransport::Identity::self_signed(["localhost"])
-        .map_err(|_| Error::invalid("Cannot create collector certificate"))?;
+    let tls = certificate::load_or_create(home)?;
     let pin = tls.certificate_chain().as_slice()[0].hash();
     let config = ServerConfig::builder()
         .with_bind_address(bind)

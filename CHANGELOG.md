@@ -18,6 +18,7 @@ The latest release notes for Birdsong are for [0.1.0](#010-2026-12-15).
   Subagents share the parent session handle when available.
 - Connect paired machines with WebTransport and optional mDNS discovery.
   Windows can run the network client. Unix sockets remain the default.
+  A valid collector certificate and its pin survive restarts.
 
 ### Changed
 

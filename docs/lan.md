@@ -88,7 +88,14 @@ read the whole roster and publish observations. Device labels are self-reported.
 The collector timestamps and expires observations. A connection closing never
 removes a session immediately. The next connection starts with a fresh roster.
 
-Each collector start creates a new certificate. Verify its fingerprint through
-a trusted channel and update `BIRDSONG_PIN` on clients. A connection failure
+The collector stores its certificate and private key in `lan-identity.pem`
+(mode 0600). **Never copy this file to clients.** Restarts reuse the same
+pin while the certificate is valid. WebTransport pins allow at most 14 days
+of validity. If a long-running collector stops accepting new connections
+after that window, restart it to renew the expired certificate. Verify the
+new fingerprint through a trusted channel and update `BIRDSONG_PIN` on clients.
+To rotate early, stop the collector and move the PEM file aside.
+
+A connection failure
 never silently redirects an event to another collector. To revoke all pairings,
 stop the collector, remove its `lan.key`, restart and pair again.

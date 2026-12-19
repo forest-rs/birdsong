@@ -66,7 +66,14 @@ impl Identity {
         }
         let mut key = [0; 32];
         File::open("/dev/urandom")?.read_exact(&mut key)?;
-        let temp = home.join(format!(".identity-{}.tmp", std::process::id()));
+        Self::write_private(home, name, &key)?;
+        Ok(key)
+    }
+
+    /// Publish complete credentials under the collector lock.
+    #[cfg(unix)]
+    pub(crate) fn write_private(home: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+        let temp = home.join(format!(".{name}-{}.tmp", std::process::id()));
         let mut file = File::options()
             .create_new(true)
             .write(true)
@@ -74,7 +81,7 @@ impl Identity {
             .open(&temp)?;
         // Publish the complete file atomically before accepting any connections.
         let written = (|| {
-            file.write_all(&key)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&temp, home.join(name))
         })();
@@ -82,7 +89,7 @@ impl Identity {
             let _ = fs::remove_file(&temp);
             return Err(e.into());
         }
-        Ok(key)
+        Ok(())
     }
 
     #[cfg(feature = "lan")]

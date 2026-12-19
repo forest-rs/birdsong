@@ -968,9 +968,23 @@ mod lan {
 
         fn serve(extra: &[&str]) -> Self {
             let mut f = Fixture::new();
+            let (address, pin) = Self::listen(&mut f, "127.0.0.1:0", extra);
+            let client = f.root.join("client");
+            fs::create_dir(&client).unwrap();
+            fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::copy(f.root.join("home/lan.key"), client.join("lan.key")).unwrap();
+            Self {
+                f,
+                address,
+                pin,
+                client,
+            }
+        }
+
+        fn listen(f: &mut Fixture, bind: &str, extra: &[&str]) -> (String, String) {
             let server = f
                 .command()
-                .args(["serve", "--listen", "127.0.0.1:0"])
+                .args(["serve", "--listen", bind])
                 .args(extra)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -999,16 +1013,17 @@ mod lan {
                     "local socket did not start"
                 );
             }
-            let client = f.root.join("client");
-            fs::create_dir(&client).unwrap();
-            fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::copy(f.root.join("home/lan.key"), client.join("lan.key")).unwrap();
-            Self {
-                f,
-                address: address.into(),
-                pin: pin.into(),
-                client,
-            }
+            (address.to_owned(), pin.to_owned())
+        }
+
+        fn restart(&mut self) {
+            self.f.stop();
+            let (address, pin) = Self::listen(&mut self.f, &self.address, &[]);
+            assert_eq!(address, self.address, "collector changed addresses");
+            assert_eq!(
+                pin, self.pin,
+                "collector changed its certificate on restart"
+            );
         }
 
         fn remote(&self, device: &str) -> Command {
@@ -1130,6 +1145,37 @@ mod lan {
             "permission_requested"
         );
         assert_eq!(baseline, read(&pair.address));
+    }
+
+    #[test]
+    fn collector_reuses_private_tls_identity_and_rejects_corruption() {
+        let mut pair = Pair::start();
+        let file = pair.f.root.join("home/lan-identity.pem");
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!pair.client.join("lan-identity.pem").exists());
+        pair.restart();
+        pair.report("pc", "working");
+        assert_eq!(pair.f.query(&["status"])["sessions"], 1);
+        pair.f.stop();
+        fs::write(&file, "broken").unwrap();
+        let result = pair
+            .f
+            .command()
+            .args([
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--watch",
+                "--count",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let err: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(err["error"]["code"], "identity_key");
+        assert_eq!(fs::read(file).unwrap(), b"broken");
     }
 
     #[test]
